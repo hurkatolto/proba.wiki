@@ -1,839 +1,561 @@
-%#!/usr/bin/env escript -c
+-module(check_verify_signature).
+-export([start/0]).
 
-%%==============================================================================
-%% Automate converting .tpl files into csv files describing the different fields
-%%
-%% Output format:
-%%
-%% fields   xml-path-pacs-008                           conv-pacs-008 ...
-%% msgid    /choice/FIToFICstmrCdtTrf/GrpHdr/MsgId      conv:string(5)
-%%
-%% Usage:
-%% bcsis.escript input_file output_file
-%%==============================================================================
+-include("/home/tothlac/bin/flog.hrl").
+-include_lib("fpsutils/include/dbrecords.hrl").
+-include_lib("fpsutils/include/fpscodes.hrl").
+-include_lib("eunit/include/eunit.hrl").
+-include_lib("ifport/include/ifport.hrl").
+-include_lib("misctab/include/misc.hrl").
 
--module(bcsis_convert).
+-define(ECHO_FILE, "xml_echo_request_with_sign.xml").
+-define(FORMAT, {iso20022_tch, 1}).
 
--include("erlsom_parse.hrl").
 
-%% csv file
--define(INTERNAL_OUT, "internals.csv").
--define(EXTERNAL_OUT, "externals.csv").
+-define(LIB, msg_transformer_signature_lib).
 
-%% txt format
--define(INTERNAL_TXT, "internals.txt").
--define(EXTERNAL_TXT, "externals.txt").
+start() ->
+    start_apps([sasl, elogger, ips_log, counting, msg_transformer, mnesia, ifport]),
+    timer:sleep(1000),
+    verify_signature().
 
-%% erlang format
--define(INTERNAL_ERL, "internals_erl.txt").
--define(EXTERNAL_ERL, "externals_erl.txt").
-
--define(EXTERNAL_TEMPLATES, ["msg_format_bcsis.tpl"]).
--define(PATH_JUMP_LNG, 2).
-
--export([main/1,
-         get_path_ns/4,
-         get_in_nss/1,
-         get_tag_types/2,
-         get_out_nss/1,
-         write_internals/0,
-         write_externals/0]).
-
-%-type req_descriptor() :: {atom(), string()}.
--type request()        :: {Field :: atom() | {atom(), atom()},
-                           Path :: list(term()),
-                           Conv :: string(),
-                           RequestName :: string()}.
-
--spec main(In) -> Result when
-    In :: [],
-    Result :: ok.
-main([]) ->
-    _Model = bcsis_templates:model(),
-    try
-        write_internals(),
-        write_externals()
-    catch Error:Reason ->
-        log_error(Error, Reason, "Something went wrong...")
+verify_signature() ->
+    {ok, Bin} = file:read_file(?ECHO_FILE),
+    {ok, Res, _} =  mt:to_ipsmsg_proplist(?FORMAT, Bin),
+    PropList = ?LIB:decode_additional_fields(Res),
+    io:format("~p ~p PropList: '~p' ~n", [?MODULE, ?LINE, PropList]),
+    create_table(),
+    check_key(),
+    case msg_transformer_signature_lib:verify_signature(Bin, PropList, "0012") of
+        {ok, _} ->
+            IpsMsg = dbutils:'#set-ipsmsg'(PropList, #ipsmsg{}),
+            io:format("~p ~p IpsMsg: '~p' ~n", [?MODULE, ?LINE, IpsMsg]),
+            IpsMsg;
+        {error, _ErrorCode, _Original} = Error ->
+            io:format("~p ~p Error: '~p' ~n", [?MODULE, ?LINE, Error])
     end.
 
--spec write_internals() -> any().
-write_internals() ->
-    Internals = lists:flatten(parse_convs(bcsis_templates:internal_conversions())),
-    write_logs(Internals, ?INTERNAL_TXT, ?INTERNAL_ERL),
-    Converted = conv_internals(Internals, []),
-    write_csv(Converted, ?INTERNAL_OUT).
+start_apps([]) -> ok;
+start_apps([App | Rest]) ->
+    application:start(App),
+    start_apps(Rest).
 
--spec write_externals() -> any().
-write_externals() ->
-    Externals = parse_convs(bcsis_templates:external_conversions()),
-    write_logs(Externals, ?EXTERNAL_TXT, ?EXTERNAL_ERL),
-    Converted = conv_internals(Externals, []),
-    write_csv(Converted, ?EXTERNAL_OUT).
+create_table() ->
+    mnesia:create_table(ifport, [{attributes, record_info(fields, ifport)}]),
+    mnesia:create_table(misc, [{attributes, record_info(fields, misc)}]),
+    mnesia:wait_for_tables([ifport, misc], timer:minutes(1)),
+    IPort =
+        #ifport{bank = "0012",
+                vclock = [{'4n1@ipap628',{1,509477369}}],
+                name = "Bank 12",
+                transport = sock_act,
+                params = [{port,15007},
+                          {incoming_key,{2, "CN=rsa2,OU=ips,O=vocalink,L=rickmansworth,ST=Unknown,C=uk"}}],
+                fmt = iso20022},
+    Res = mnesia:transaction(fun() -> mnesia:write(IPort) end),
+    io:format("~p ~p Res: '~p' ~n", [?MODULE, ?LINE, Res]),
+    CSKey = #misc{key = currentsessionkey,
+                  vclock = [{tnode@ipap628,{1,509477402}}],
+                  data = {0,"0"}},
+    Res2 = mnesia:transaction(fun() -> mnesia:write(CSKey) end),
+    io:format("~p ~p Res2: '~p' ~n", [?MODULE, ?LINE, Res2]).
 
-conv_internals([], Res) ->
-    lists:flatten(Res);
-conv_internals([{FieldID, _, _, _} | _] = L, Res) ->
-    Matching = lists:filter(fun({F, _, _, _}) -> F =:= FieldID end, L),
-    Remaining = L -- Matching,
-    New = {FieldID, [{Path, Conv, name_to_xml_id(Name)} || {_, Path, Conv, Name} <- Matching]},
-    conv_internals(Remaining, [New | Res]).
 
--spec parse_convs(Conversions) -> Result when
-    Conversions :: list(term()),
-    Result :: list(request()).
-parse_convs(Conversions) ->
+check_key() ->
+    Res1 = ifport:incoming_interface_key("0012"),
+    io:format("~p ~p Res1: '~p' ~n", [?MODULE, ?LINE, Res1]),
     try
-        lists:flatten(
-            [read_conv_info(ConvId, Info) || {ConvId, Info} <- Conversions])
-    catch E:R ->
-        log_error(E, R, "Could not read template info"),
-        []
-    end.
-
--spec read_conv_info(ConvId, Info) -> Result when
-    ConvId :: string(),
-    Info :: term(),
-    Result :: list(request()).
-read_conv_info(ConvId, Info) ->
-    [{Field, Path, ConvertMethod, ConvId} ||
-        {Field,  Path, ConvertMethod} <- lists:flatten(read_info(Info, [], [], ConvId))].
-
--spec read_info(Info, Path, Mappings, ConvId) -> Res when
-    Info :: term(),
-    Path :: list(string()),
-    Mappings :: list(),
-    ConvId :: list(string()) | list(atom()),
-    Res :: list(request()).
-read_info({extra, Extras}, Path, Mappings, ConvId) ->
-    [read_info({"", Mapping, Conv}, ['extra' | Path], Mappings, ConvId)
-        || {Mapping, Conv} <- Extras];
-read_info(Info, Path, Mappings, ConvId) when is_list(Info) ->
-    [read_info(I, Path, Mappings, ConvId) || I <- Info];
-read_info({choice, Info}, Path, Mappings, ConvId) ->
-    read_info(Info, Path, Mappings, ConvId);
-read_info({Name, {if_undef, Mapping, ConvertMethod}}, Path, _Mappings, ConvId) ->
-    %% Create a new mapping and give it back in the following format:
-    %% {PathToEl, FieldLocation, ConversionMethod}}
-    NewPath =
-        try
-            get_path_ns(in, conv_req_id(ConvId), Name, Path)
-        catch _Error:_Reason ->
-            get_fb_path(Name, Path)
-        end,
-    El = create_mapping(Name, NewPath, Mapping, ConvertMethod),
-    El;
-read_info({Name, Info}, Path, Mappings, ConvId) ->
-    try
-        NewPath = get_path_ns(in, conv_req_id(ConvId), Name, Path),
-        read_info(Info, NewPath, Mappings, ConvId)
+        Res2 = ifport:outgoing_interface_key("0012"),
+        io:format("~p ~p Res2: '~p' ~n", [?MODULE, ?LINE, Res2])
     catch Error:Reason ->
         Stack = erlang:get_stacktrace(),
-        io:format("~p ~p {Error, Reason, Name, Path, Stack}: '~p' ~n", [?MODULE,
-                ?LINE, {Error, Reason, Name, Path, Stack}]),
-        read_info(Info, Path, Mappings, ConvId)
-    end;
-read_info({Name, Mapping, ConvertMethod}, Path, _Mappings, ConvId) ->
-    %% Create a new mapping and give it back in the following format:
-    %% {PathToEl, FieldLocation, ConversionMethod}}
-    NewPath =
-        try
-            get_path_ns(in, conv_req_id(ConvId), Name, Path)
-        catch _Error:_Reason ->
-            get_fb_path(Name, Path)
-        end,
-    El = create_mapping(Name, NewPath, Mapping, ConvertMethod),
-    El.
-
-get_fb_path(Name, Path) ->
-    case contains_ns(Name) of
-        true ->
-            [Name | Path];
-        false ->
-            [ns_name_with_path(Name, Path) | Path]
+        io:format("~p ~p {Error, Reason, Stack}: '~p' ~n", [?MODULE, ?LINE, {Error, Reason, Stack}])
     end.
 
-ns_name_with_path(Name, []) ->
-    Name;
-ns_name_with_path(Name, [H | _]) ->
-    case string:tokens(atom_to_list(H), ":") of
-        [Ns, _] ->
-            list_to_atom(Ns ++ ":" ++ atom_to_list(Name));
-        _ ->
-            Name
-    end.
 
-%%
-%% Returns :
-%% {Field, Path, ConversionMethod}}
-%%
-create_mapping(_Name, Path, Mapping, ConvertMethod) ->
-    Path1 = create_path_description(Path),
-    Res = {Mapping, Path1, ConvertMethod},
-    Res.
 
-create_path_description(Path0) ->
-    Path1 = [to_string(P) || P <- lists:reverse(Path0)],
-    "/" ++ string:join(Path1, "/").
 
 
-%%------------------------------------------------------------------------------
-%% Dir :: in | out
-%% Req :: [direct_debit] | ["direct_debit"]
-%% Current :: 'FinInstnId'
-%% Path :: ['FIId', 'Fr', 'ns2:AppHdr'] if direction:in |
-%%         ['head:FIId', 'head:Fr', 'AppHdr'] if direction:out
-%% Res :: ['FIId', 'Fr', 'ns2:AppHdr'] if direction:in |
-%%        ['head:FIId', 'head:Fr', 'AppHdr'] if direction:out
--spec get_path_ns(Dir, [Req], Current, Path) -> Res when
-    Dir :: in | out,
-    Req :: atom() | string(),
-    Current :: atom(),
-    Path :: list(atom()),
-    Res :: list(atom()).
-get_path_ns(Dir, [Req], Current, Path) when is_list(Req) ->
-    get_path_ns(Dir, [list_to_atom(Req)], Current, Path);
-get_path_ns(Dir, [Req], Current, Path) when is_atom(Req) ->
-    case is_attr(Current) of
-        false ->
-            NsFun = ns_fun(Dir),
-            Nss = NsFun([Req]),
-            OutNss = get_out_nss([Req]),
-            Res = get_path(Current, Nss, OutNss, Path) ++ Path,
-            Res;
-        true ->
-            Path
-    end.
-
-%% ReqName :: [direct_debit] | ["direct_debit"]
-%% Out :: ["ne", "head"]
--spec get_out_nss([ReqName]) -> Res when
-    ReqName :: atom() | string(),
-    Res :: list(string()).
-get_out_nss(ReqName) ->
-    get_out_nss1(conv_req_id(ReqName)).
-
-get_out_nss1([ReqName]) when is_atom(ReqName) ->
-    {_, _, Ns, _} = lists:keyfind(ReqName, 1, namespaces()),
-    [Ns, "head"];
-get_out_nss1([ReqName]) when is_list(ReqName) ->
-    get_out_nss1([list_to_atom(ReqName)]).
-
-%% ReqName :: [direct_debit] | ["direct_debit"]
-%% Out :: ["ns9", "ns2"]
--spec get_in_nss([ReqName]) -> Res when
-    ReqName :: atom() | string(),
-    Res :: list(string()).
-get_in_nss(ReqName) ->
-    get_in_nss1(conv_req_id(ReqName)).
-
-get_in_nss1([ReqName]) when is_atom(ReqName) ->
-    {_, _, _, Ns} = lists:keyfind(ReqName, 1, namespaces()),
-    [Ns, "ns2"];
-get_in_nss1([ReqName]) when is_list(ReqName) ->
-    get_in_nss1([list_to_atom(ReqName)]).
-
-name_to_xml_id([Name]) when is_list(Name) ->
-    name_to_xml_id([list_to_atom(Name)]);
-name_to_xml_id([Name]) when is_atom(Name) ->
-    case lists:keyfind(Name, 1, namespaces()) of
-        {_, XmlId, _, _} ->
-            XmlId;
-        _ ->
-            Name
-    end;
-name_to_xml_id([_, _] = Name) ->
-    Name.
-
--spec namespaces() ->
-    list({atom(), string(), string(), string()}).
-namespaces() ->
-    [{signOnReq,             "admn.001.001.01", "sr", "ns13"},
-     {signOnResp,            "admn.002.001.01", "rs", "ns14"},
-     {signOffReq,            "admn.003.001.01", "fr", "ns11"},
-     {signOffResp,           "admn.004.001.01", "rf", "ns12"},
-     {echoReq,               "admn.005.001.01", "er", "ns9"},
-     {echoResp,              "admn.006.001.01", "re", "ns10"},
-     {credit_transfer,       "pacs.008.001.02", "ct", "ns3"},
-     {direct_debit,          "pacs.003.001.02", "dd", "ns4"},
-     {direct_debit_reversal, "pacs.007.001.02", "pr", "ns7"},
-     {psr,                   "pacs.002.001.03", "ps", "ns5"},
-     {rv,                    "camt.056.001.01", "pc", "ns6"},
-     {rvr,                   "camt.029.001.03", "ri", "ns8"},
-     {snm,                   "admi.004.001.01", "ne", "ns15"},
-     {mac_mismatch,          "admi.002.001.01", "mr", "ns16"},
-     {statement_request,     "stmt.001.001.01", "br", "ns17"},
-     {statement_response,    "stmt.002.001.01", "bp", "ns18"}].
-
-conv_req_id(["MTID_FIN_RESPONSE"]) -> [psr];
-conv_req_id(["MTID_REVERSAL", "MTID_REVERSAL_REPEAT"]) -> [rv];
-conv_req_id(["MTID_REVERSAL_RESPONSE"]) -> [rvr];
-conv_req_id(["MTID_STATEMENT_REQUEST"]) -> [statement_request];
-conv_req_id(["MTID_STATEMENT_RESPONSE"]) -> [statement_response];
-conv_req_id(['MTID_FIN_RESPONSE']) -> [psr];
-conv_req_id(['MTID_REVERSAL', 'MTID_REVERSAL_REPEAT']) -> [rv];
-conv_req_id(['MTID_REVERSAL_RESPONSE']) -> [rvr];
-conv_req_id(['MTID_STATEMENT_REQUEST']) -> [statement_request];
-conv_req_id(['MTID_STATEMENT_RESPONSE']) -> [statement_response];
-conv_req_id(Name) -> Name.
-
-%% Dir :: in | out
-%% NsFun :: get_in_nss | get_out_nss
--spec ns_fun(Dir) -> Res when
-    Dir :: in | out,
-    Res :: fun().
-ns_fun(in) ->
-    fun get_out_nss/1;
-ns_fun(out) ->
-    fun get_out_nss/1.
-
-%% Current :: 'FinInstnId'
-%% Nss :: ["ns9", "ns2"] | ["fr", "head"]
-%% OutNss :: ["fr", "head"]
-%% Path :: ['head:Fr', 'AppHdr', 'Message']
-%% Result :: ['head:FinInstnId', 'head:FIId','head:Fr', 'AppHdr', 'Message']
--spec get_path(Current, Nss, OutNss, Path) -> Result when
-    Current :: atom(),
-    Nss :: list(string()),
-    OutNss :: list(string()),
-    Path :: list(atom()),
-    Result :: list(atom()).
-get_path(Current, Nss, _OutNss, Path) ->
-    GoalPos = get_path_goal(Path),
-    TagsTypes = get_tag_types(Current, Nss),
-    case find_path(TagsTypes, GoalPos, [], 0, []) of
-        {ok, Result} ->
-            Result;
-        {error, no_path} ->
-            throw({error, {no_path, Current, Path}})
-    end.
-
-%% Path = ['head:Fr', ...]
-%% Result :: '_document' if the list is empty
-%%           otherwise : 'AppHdr'
--spec get_path_goal(Path) -> Result when
-    Path :: list(atom()),
-    Result :: atom().
-get_path_goal([]) -> '_document';
-get_path_goal([H | _T]) -> H.
-
-%% TagsTypes :: [{'head:FinInstnId', 'head:Party9Choice'}, ...]
-%% GoalPos :: '_document' : reaching the top of the tree
-%%            'head:Fr'   : reaching a possible direct or not direct parent
-%% Depth :: int
-%% Result :: {ok, ['head:FinInstnId', ' head:FIId']} |
-%%           {error, no_path}
--spec find_path(TagsTypes, GoalPos, Acc, Depth, Results) -> Result when
-    TagsTypes :: list({Tag :: atom(), Type :: atom()}),
-    GoalPos :: atom(),
-    Acc :: list(atom()),
-    Depth :: non_neg_integer(),
-    Results :: list(list()),
-    Result :: {ok, list(atom())} | {error, no_path}.
-find_path([], _GoalPos, _Res, _Depth, Results) ->
-    %% having the results return the shortest path
-    Sorted = lists:sort(fun(L1, L2) -> length(L1) < length(L2) end, Results),
-    case Sorted of
-        [] -> {error, no_path};
-        [H | _] -> {ok, H}
-    end;
-find_path([{Tag, _Type, ParentType} | Tail], GoalPos, Res, Depth, Results) ->
-    case find_path_branch(Tag, ParentType, ParentType, GoalPos, Res, Depth) of
-        {ok, []} ->
-            find_path(Tail, GoalPos, Res, Depth, Results);
-        {ok, TagsFound} ->
-            find_path(Tail, GoalPos, Res, Depth, [TagsFound | Results]);
-        {error, _}  ->
-            find_path(Tail, GoalPos, Res, Depth, Results)
-    end.
-
-find_path_branch(Tag, Type, ParentType, GoalPos, Res, Depth) ->
-    case goal_condition(GoalPos, Type, Tag) of
-        {ok, TagsFound} ->
-            {ok, lists:reverse(TagsFound ++ Res)};
-        {error, no_path} ->
-            case Depth < ?PATH_JUMP_LNG of
-                true ->
-                    %% have not reached the max depth yet
-                    TagsTypes = get_type_tags(ParentType, true),
-                    find_path(TagsTypes, GoalPos, [Tag | Res], Depth + 1, []);
-                false ->
-                    %% max depth
-                    {error, no_path}
-            end
-    end.
-
-goal_condition('_document' = _Pos, _Type, 'Message') ->
-    {ok, ['Message']};
-goal_condition('_document' = Pos, Type, Tag) ->
-    Parents = get_type_parents(Type),
-    case lists:member(Pos, Parents) of
-        true ->
-            {ok, ['Message', Tag]};
-        false ->
-            {error, no_path}
-    end;
-goal_condition(GoalTag, Type, Tag) ->
-    TagTypes = get_type_tags(Type, false),
-    case lists:keyfind(GoalTag, 1, TagTypes) of
-        false ->
-            {error, no_path};
-        {GoalTag, _, _} ->
-            {ok, [Tag]}
-    end.
-
-is_attr(Tag0) ->
-    Tag = tag_without_ns(atom_to_list(Tag0)),
-    Tag =:= "#text".
-
-%%------------------------------------------------------------------------------
-%% Tag :: 'FinInstnId'
-%% Nss :: ["head", "ct"]
-%% Result :: [{head:FinInstnId', 'head:Branch...Type5'}, ...]
--spec get_tag_types(Tag, Nss) -> Result when
-    Tag :: atom(),
-    Nss :: list(string()),
-    Result :: list({atom(), atom()}).
-get_tag_types(Tag, Nss) ->
-    lists:foldl(fun(T, A) ->
-                    get_tag_types(T) ++ A
-                end, [], ns_tags(Tag, Nss)).
-
-get_tag_types(Tag) ->
-    lists:foldl(fun(Type, A) ->
-                    get_tag_types2(Tag, Type) ++ A
-                end, [], bcsis_templates:types()).
-
-get_tag_types2(Tag, #type{els = Els, nm = Parent}) ->
-    lists:foldl(fun(El, A) ->
-                    get_tag_types_from_el(Tag, El, Parent) ++ A
-                end, [], Els).
-
-get_tag_types_from_el(Tag, #el{alts = Alts}, Parent) ->
-    lists:foldl(fun(#alt{tag = Tag1, tp = Type}, A) when Tag1 =:= Tag->
-                        [{Tag, Type, Parent} | A];
-                   (_, A) ->
-                        A
-                end, [], Alts).
-
-ns_tags(Tag, Nss) ->
-    case no_ns_tag(Tag) of
-        true ->
-            [Tag];
-        false ->
-            [list_to_atom(N ++ ":" ++ atom_to_list(Tag)) || N <- Nss]
-    end.
-
-no_ns_tag(Tag) ->
-    lists:member(Tag, no_ns_tags()) orelse contains_ns(Tag).
-
-%% Tag :: 'head:FinInstnId'
-%% Res :: boolean()
--spec contains_ns(Tag) -> Res when
-    Tag :: atom(),
-    Res :: boolean().
-contains_ns(Tag) when is_atom(Tag) ->
-    lists:member($:, atom_to_list(Tag));
-contains_ns(_) ->
-    false.
-
-no_ns_tags() ->
-    ['AppHdr', 'SystemNotificationEvent', 'SignOnResponse', 'SignOnRequest',
-     'SignOffResponse', 'SignOffRequest', 'ResolutionOfInvestigation',
-     'PaymentStatus', 'PaymentReversal', 'PaymentCancellation',
-     'MessageReject', 'EchoResponse', 'EchoRequest', 'DirectDebit',
-     'CreditTransfer', 'BankStatementResponse', 'BankStatementRequest',
-     'BankStatement', 'Message'].
-
-tag_without_ns(Tag) ->
-    case string:tokens(Tag, ":") of
-        [_, T] -> T;
-        [T] -> T
-    end.
-
-%%------------------------------------------------------------------------------
-%% Type :: 'head:Party9Choice'
-%% Cut :: true | false          %% if set to true namespaces will be closed
-%%                              %% if some conditions are met
-%% Result :: [{'head:Fr', 'head:Party9Choice'},
-%%            {'head:To', 'head:Party9Choice'}]
-
--spec get_type_tags(Type, Cut) -> Result when
-    Type :: atom(),
-    Cut :: boolean(),
-    Result :: list(atom()).
-get_type_tags(Type, Cut) ->
-    lists:foldl(fun(T, A) ->
-                    get_type_tags2(Type, T, Cut) ++ A
-                end, [], bcsis_templates:types()).
-
-get_type_tags2(Type, #type{els = Els, nm = Parent}, Cut) ->
-    lists:foldl(fun(El, A) ->
-                    get_type_tags_from_el(Type, El, Parent, Cut) ++ A
-                end, [], Els).
-
-get_type_tags_from_el(Type, #el{alts = Alts}, Parent, Cut) ->
-    lists:foldl(fun(#alt{tag = Tag, tp = TypeName}, A) when Type =:= TypeName ->
-                        [{maybe_cut_ns(Tag, Cut), Type, Parent} | A];
-                    (_, A) ->
-                        A
-                end, [], Alts).
-
-%% 'head:AppHdr' -> 'AppHdr', other tags won't be changed
-maybe_cut_ns(Tag, true) ->
-    Tag1 = atom_to_list(Tag),
-    case string:tokens(Tag1, ":") of
-        [_, TagNoNs] ->
-            case lists:member(list_to_atom(TagNoNs), no_ns_tags()) of
-                true ->
-                    list_to_atom(TagNoNs);
-                false ->
-                    Tag
-            end;
-        _ ->
-            Tag
-    end;
-maybe_cut_ns(Tag, false) ->
-    Tag.
-
-%%------------------------------------------------------------------------------
-%% Type :: head:Party9Choice
-%% Result :: ['head:BusinessApplicationHeader1']
--spec get_type_parents(Type) -> Result when
-    Type :: atom(),
-    Result :: list(atom()).
-get_type_parents(Type) ->
-    lists:foldl(fun(T, A) ->
-                    get_type_parents2(Type, T) ++ A
-                end, [], bcsis_templates:types()).
-
-get_type_parents2(Type, #type{els = Els, nm = Parent}) ->
-    lists:usort(lists:foldl(fun(El, A) ->
-                                get_type_parents_from_el(Type, El, Parent) ++ A
-                        end, [], Els)).
-
-get_type_parents_from_el(Type,  #el{alts = Alts}, Parent) ->
-    lists:foldl(fun(#alt{tp = TypeName}, A) when Type =:= TypeName ->
-                        [Parent | A];
-                    (_, A) ->
-                        A
-                end, [], Alts).
-
-%%------------------------------------------------------------------------------
-%% Writing the contents in erlang tuple and txt formats
-%% Template = list({"SDVA", "/Message/CreditTransfer/ct:FIToFICstmrCdtTrf/ct:CdtTrfTxInf/ct:PmtTpInf/ct:SvcLvl/ct:Cd",
-%%                  constant, [credit_transfer]})
--spec write_logs(Template, TxtOutput, ErlOutput) -> Result when
-    Template :: list({string(), string(), term(), term()}),
-    TxtOutput :: file:filename(),
-    ErlOutput :: file:filename(),
-    Result :: ok | {error, term()}.
-write_logs(Template, TxtOutput, ErlOutput) ->
-    ReqDescriptions = get_request_descriptions(Template),
-    write_txt(ReqDescriptions, TxtOutput),
-    write_erl(ReqDescriptions, ErlOutput).
-
-get_request_descriptions(Template) ->
-    T2 = lists:sort([{name_to_xml_id(Req), Location, Path, Conv} ||
-                       {Location, Path, Conv, Req} <- Template]),
-    collect_request_descs(T2, []).
-
-collect_request_descs([], Res) ->
-    Res;
-collect_request_descs([{Id, _, _, _}  | _] = L, Res) ->
-    Matching = lists:filter(fun({I, _, _, _}) when Id =:= I -> true;
-                               (_) -> false
-                            end, L),
-    Remaining = L -- Matching,
-    collect_request_descs(Remaining, [{Id, Matching} | Res]).
-
-write_txt(Descriptions, FileName) ->
-    case file:open(FileName, [write]) of
-        {ok, Fd} ->
-            [write_txt_req(D, Fd) || D <- Descriptions],
-            file:close(Fd),
-            ok;
-        {error, Reason} ->
-            io:format("~p ~p Reason: '~p' ~n", [?MODULE, ?LINE, Reason]),
-            {error, Reason}
-    end.
-
-write_txt_req({Id, Desc}, Fd) ->
-    log(Fd, "\n\n\n\n~s:\n", [Id]),
-    [write_txt_ln(D, Fd) || D <- Desc].
-
-write_txt_ln({_, Field, Path, Conv}, Fd) ->
-    log(Fd, "~80s; ~110s; ~90p\n",
-        [to_string(Field), to_string(Path), Conv]).
-
-write_erl(Descriptions, FileName) ->
-    case file:open(FileName, [write]) of
-        {ok, Fd} ->
-            [write_erl_req(D, Fd, FileName) || D <- Descriptions],
-            file:close(Fd),
-            ok;
-        {error, Reason} ->
-            io:format("~p ~p Reason: '~p' ~n", [?MODULE, ?LINE, Reason]),
-            {error, Reason}
-    end.
-
-write_erl_req({Id, Descs}, Fd, FileName) ->
-    log(Fd, "%% -- ~p --\n", [Id]),
-    log(Fd, "{~p, [\n", [Id]),
-    write_erl_lns(Descs, Fd),
-    %% write the tuples into the different req files
-    {ok, Fd1} = file:open(FileName ++ "." ++ to_string(Id), [write]),
-    write_erl_lns_file(Descs, Fd1),
-    log(Fd, "]}.\n\n", []),
-    file:close(Fd1),
-    %% let's write the different requests in csv format as well
-    [Name, _] = string:tokens(FileName, [$_]),
-    FNCsv = Name ++ "_" ++ to_string(Id) ++ ".csv",
-    open_and_write_contents(FNCsv, fun write_csv_req/2, Descs),
-%    [Name, _] = string:tokens(FileName, [$_]),
-%    {ok, Fd2} = file:open(Name ++ "_" ++ to_string(Id) ++ ".csv", [write]),
-%    [write_csv_req(D, Fd2) || D <- Descs],
-%    file:close(Fd2),
-
-    %% print contents to the properties file
-    PropFName = to_string(Id) ++ ".properties",
-    open_and_write_contents(PropFName, fun write_prop_file/2, Descs),
-%    {ok, Fd3} = file:open(PropFName, [write]),
-%    [write_prop_file(D, Fd3) || D <- Descs],
-%    file:close(Fd3),
-    %% Print contents to .ftl files
-    TflFName = to_string(Id) ++ ".tfl",
-    open_and_write_contents(TflFName, fun write_tfl_file/2, Descs),
-%    {ok, Fd4} = file:open(TflFName, [write]),
-%    [write_tfl_file(D, Fd4) || D <- Descs],
-%    file:close(Fd4),
-    ok.
-
-open_and_write_contents(Name, WriteFun, Descs) ->
-    case file:open(Name, [write]) of
-        {ok, Fd} ->
-            [WriteFun(D, Fd) || D <- Descs],
-            file:close(Fd);
-        {error, Reason} ->
-            log_error(Reason, "Could not open file")
-    end.
-
-write_erl_lns([], _Fd) ->
-    ok;
-write_erl_lns([{_, Field, Path, Conv}], Fd) ->
-    write_erl_ln(Field, Path, Conv, Fd, "");
-write_erl_lns([{_, Field, Path, Conv} | T], Fd) ->
-    write_erl_ln(Field, Path, Conv, Fd, ","),
-    write_erl_lns(T, Fd).
-
-write_erl_ln(Field, Path, Conv, Fd, Nln) ->
-    Msg = fmt("{~p, ~p, ~p}~s",
-              [Field, Path, Conv, Nln]),
-    log(Fd, "       ~-1340s\n", [Msg]).
-
-write_erl_lns_file([], _Fd) ->
-    ok;
-write_erl_lns_file([{_, Field, Path, Conv}], Fd) ->
-    write_erl_ln_file(Field, Path, Conv, Fd, ".");
-write_erl_lns_file([{_, Field, Path, Conv} | T], Fd) ->
-    write_erl_ln_file(Field, Path, Conv, Fd, "."),
-    write_erl_lns_file(T, Fd).
-
-write_prop_file({_, Field, Path, _Conv}, Fd) ->
-    log(Fd, "~s=~s\n", [to_string(Field), trim_leading_slash(Path)]).
-
-trim_leading_slash([$/ | R]) -> R;
-trim_leading_slash(V) -> V.
-
-write_tfl_file(_, _) ->
-    ok.
-
-write_csv_req({_, Field, Path, Conv}, Fd) ->
-    log(Fd, "~80s; ~110s; ~90p\n",
-        [to_string(Field), to_string(Path), to_string(Conv)]).
-
-write_erl_ln_file(Field, Path, Conv, Fd, Nln) ->
-    Msg = fmt("{~p, ~p, ~p}~s",
-              [Field, Path, Conv, Nln]),
-    log(Fd, "~-1340s\n", [Msg]).
-
-write_csv(Internals, File) ->
-    case file:open(File, [write]) of
-        {ok, Fd} ->
-            write_csv2(Fd, Internals),
-            file:close(Fd),
-            ok;
-        {error, Reason} ->
-            io:format("~p ~p Reason: '~p' ~n", [?MODULE, ?LINE, Reason])
-    end.
-
-write_csv2(Fd, Internals) ->
-    [write_csv_internal(Fd, I) || I <- Internals].
-
-write_csv_internal(Fd, {FieldName, Infos}) ->
-    write_csv_head(Fd, Infos),
-    write_csv_data(Fd, FieldName, Infos),
-    log(Fd, "\n").
-
-write_csv_head(Fd, Infos) ->
-    log(Fd, "~80s;", ["fields"]),
-    write_csv_head_fields(Fd, Infos),
-    log(Fd, "\n").
-
-write_csv_head_fields(_, []) ->
-    ok;
-write_csv_head_fields(Fd, [{_, _, Id} | T]) ->
-    Path = fmt("path-~s", [Id]),
-    Conv = fmt("conv-~s", [Id]),
-    log(Fd, "~110s; ~90s;", [Path, Conv]),
-    write_csv_head_fields(Fd, T).
-
-write_csv_data(Fd, FieldName, Infos) ->
-    log(Fd, "~80s;", [to_string(FieldName)]),
-    write_csv_data_fields(Fd, Infos),
-    log(Fd, "\n").
-
-write_csv_data_fields(_Fd, []) ->
-    ok;
-write_csv_data_fields(Fd, [{Path, Conv, _Id} | T]) ->
-    try
-        log(Fd, "~110s; ~90s;", [to_string(Path), to_string(Conv)])
-    catch _:_ ->
-        log(Fd, "~110s; ~90p;", [to_string(Path), to_string(Conv)])
-    end,
-    write_csv_data_fields(Fd, T).
-
-log(Fd, Msg) ->
-    file:write(Fd, Msg).
-
-log(Fd, Msg0, Args) ->
-    log(Fd, fmt(Msg0, Args)).
-
-fmt(Msg, Args) ->
-    lists:flatten(io_lib:format(Msg, Args)).
-
--spec to_string(V) -> Res when
-    V :: atom() | string(),
-    Res :: string().
-to_string(V) when is_atom(V) ->
-    atom_to_list(V);
-to_string(V) when is_list(V) ->
-    V;
-to_string(V) ->
-    fmt("~p", [V]).
-
--spec log_error(Error, Reason, Msg) -> Result when
-    Error :: atom(),
-    Reason :: term(),
-    Msg :: string(),
-    Result :: ok.
-log_error(Error, Reason, Msg) ->
-    Stack = erlang:get_stacktrace(),
-    io:format(
-        user,
-        "\n\n--------------------------------------------------------------\n"
-        "Error: ~p, Reason: ~p\n"
-        "----------------------------------------------------------------\n"
-        "Message:\n~p\n"
-        "Stack:\n~p\n\n\n",
-        [Error, Reason, Msg, Stack]).
-
--spec log_error(Error, Msg) -> Result when
-    Error :: atom(),
-    Msg :: string(),
-    Result :: ok.
-log_error(Error, Msg) ->
-    io:format(
-        user,
-        "\n\n--------------------------------------------------------------\n"
-        "Error: ~p\n"
-        "----------------------------------------------------------------\n"
-        "Message:\n~p\n",
-        [Error, Msg]).
+-module(check_ensure_signature).
+-export([start/0]).
+
+-include("/home/tothlac/bin/flog.hrl").
+-include_lib("fpsutils/include/dbrecords.hrl").
+-include_lib("eunit/include/eunit.hrl").
+-include_lib("ifport/include/ifport.hrl").
+-include_lib("misctab/include/misc.hrl").
+
+-define(ECHO_FILE, "xml_171.txt").
+-define(FORMAT, {iso20022_tch, 1}).
+-define(LIB, msg_transformer_signature_lib).
+
+-define(ECHO_PLIST,
+    [
+     {mtid,"9804"},
+     {functionCode,"831"},
+     {txid,"TXID000"},
+     {bencredinst,"BANK"},
+     {sndfpinst,"SWITCH"},
+     {infotext,"Infotext"},
+     {msgid,"MsgId"},
+     {additionalInfo,[{'BizMsgIdr',"BizId"}]},
+     {dateLocalTransaction,{1455,806010,286561}}
+%    {additionalInfo_sndInst,"BNPASGSG001"},
+%    {sndfpinst,"BNPASGSG"},
+%    {additionalInfo_BizMsgIdr, "B20120518BNPASGSGHAA0004786"},
+%    {additionalInfo_CreDt,"2012-05-18T14:14:47Z"},
+%    {'MsgDefIdr',"admn.005.001.01"},
+%    {msgid,"20120518141447BNPASGSGD61UBZ2TKM"},
+%    {txid,"20120518BNPASGSGHAD0000116"},
+     %    B
+%    {bencredinst,"BNPASGSG"},
+%    {dateLocalTransaction,"2012-05-18T14:14:47.000"}
+    ]).
+
+start() ->
+    start_apps([sasl, elogger, ips_log, counting, msg_transformer, mnesia, cipher]),
+    timer:sleep(1000),
+    set_envs(envs()),
+    create_table(),
+    io:format("Connections ~p\n", [msg_transformer_manager:started_connections()]),
+    ensure_signature().
+
+ensure_signature() ->
+    PropList = ?LIB:decode_additional_fields(?ECHO_PLIST),
+    io:format("~p ~p PropList: '~p' ~n", [?MODULE, ?LINE, PropList]),
+    Xml = user_default:to_xml(PropList),
+    io:format("~p ~p Xml: '~p' ~n", [?MODULE, ?LINE, Xml]),
+
+    SignedXml =  msg_transformer_signature_lib:ensure_signed(
+                        Xml, ?ECHO_PLIST, "0012"),
+    io:format("~p ~p SignedXml: '~p' ~n", [?MODULE, ?LINE, SignedXml]),
+    SignedXml.
+
+create_table() ->
+    mnesia:create_table(ifport, [{attributes, record_info(fields, ifport)}]),
+    mnesia:create_table(misc, [{attributes, record_info(fields, misc)}]),
+    mnesia:wait_for_tables([ifport, misc], timer:minutes(1)),
+    IPort =
+        #ifport{bank = "0012",
+                vclock = [{'4n1@ipap628',{1,509477369}}],
+                name = "Bank 12",
+                transport = sock_act,
+                params = [{port,15007},
+                          {incoming_key,{2, "CN=rsa2,OU=ips,O=vocalink,L=rickmansworth,ST=Unknown,C=uk"}}],
+                fmt = iso20022},
+    Res = mnesia:transaction(fun() -> mnesia:write(IPort) end),
+    io:format("~p ~p Res: '~p' ~n", [?MODULE, ?LINE, Res]),
+    CSKey = #misc{key = currentsessionkey,
+                  vclock = [{tnode@ipap628,{1,509477402}}],
+                  data = {0,"0"}},
+    Res2 = mnesia:transaction(fun() -> mnesia:write(CSKey) end),
+    io:format("~p ~p Res2: '~p' ~n", [?MODULE, ?LINE, Res2]).
+
+start_apps([]) -> ok;
+start_apps([App | Rest]) ->
+    Res = application:start(App),
+    io:format("~p ~p {App, Res}: '~p' ~n", [?MODULE, ?LINE, {App, Res}]),
+    start_apps(Rest).
+
+set_envs(Envs) ->
+    [set_envs(App, AppEnvs) || {App, AppEnvs} <- Envs].
+
+set_envs(App, Envs) ->
+    [application:set_env(App, K, V) || {K, V} <- Envs].
+
+envs() ->
+    [{ifport, [{key_info_tags, {"<A>", "</A>"}}]},
+     {cipher, [{max_queue_size, 2000},
+               {request_timeout, 5000},
+               {request_attempts, 4},
+               {recv_timeout,1800},
+               {conn_timeout,2000},
+               {dsp_info,
+                   [{dsp,dsp1,"localhost",25432,2},
+                    {dsp,dsp2,"localhost",25433,2},
+                    {dsp,dsp3,"localhost",25434,2}]}]}].
+
+
+%%-------------------------------------------------------------------
+%%% @copyright (C) 2016, Vocalink
+%%% @doc
+%%% Library functions to validate/generate signatures on incoming/outgoing
+%%% messages.
+%%% @end
+%%%-------------------------------------------------------------------
+
+-module(msg_transformer_signature_lib).
+
+-include_lib("fpsutils/include/fpscodes.hrl").
+-include_lib("counting/include/global_counters.hrl").
+
+-export([encode_additional_fields/1,
+         decode_additional_fields/1,
+         ensure_signed/3,
+         verify_signature/3]).
 
 %%==============================================================================
-%% EUNIT tests
+%% API
 %%==============================================================================
--ifdef(TEST).
+
+%%--------------------------------------------------------------------
+%% @doc
+%% Collect the values of the additionalInfo values, which is returned
+%% from Transformer in the following form:
+%% [{additionalInfo_mtid, "something"},
+%%  {additionalInfo_processingCode, "processing_code"}]
+%%
+%%  This should be merged into one proplist:
+%%  [{additionalInfo, [{mtid, "something"},
+%%                     {processingCode, "processing_code"}]}]
+%% @end
+%%--------------------------------------------------------------------
+-spec decode_additional_fields(TransformerPList :: proplists:proplist()) ->
+            proplists:proplist().
+decode_additional_fields(TransformerPList) ->
+    lists:foldl(fun merge_additional_fields/2,
+                [{additionalInfo, []}], TransformerPList).
+
+%%--------------------------------------------------------------------
+%% @doc
+%% Write the values stored in additionalInfo into several items using the
+%% following logic:
+%%
+%%  [{additionalInfo, [{mtid, "something"},
+%%                     {processingCode, "processing_code"}]}]
+%%
+%% ->
+%% [{additionalInfo_mtid, "something"},
+%%  {additionalInfo_processingCode, "processing_code"}]
+%%
+%% @end
+%%--------------------------------------------------------------------
+-spec encode_additional_fields(PropList :: proplists:proplist()) ->
+            proplists:proplist().
+encode_additional_fields(PropList) ->
+    case lists:keyfind(additionalInfo, 1, PropList) of
+        false ->
+            PropList;
+        {_, Additionals} = AdditionalTuple ->
+            AdditionalFields =
+                [{field2additional(K), V} || {K, V} <- Additionals],
+            AdditionalFields ++ (PropList -- [AdditionalTuple])
+    end.
+
+-spec ensure_signed(binary(), proplists:proplist(), string()) ->
+            {ok, binary()} | {error, term()}.
+ensure_signed(Xml, PList, If) ->
+    case should_be_signed(PList) of
+        true ->
+            io:format("~p ~p true: '~p' ~n", [?MODULE, ?LINE, true]),
+            IncomingKey = ifport:incoming_interface_key(If),
+            io:format("~p ~p IncomingKey: '~p' ~n", [?MODULE, ?LINE, IncomingKey]),
+            OutgoingKey = ifport:outgoing_interface_key(If),
+            io:format("~p ~p OutgoingKey: '~p' ~n", [?MODULE, ?LINE, OutgoingKey]),
+            RequestKey = fps_signature:request_signature_key({IncomingKey, OutgoingKey}),
+            io:format("~p ~p RequestKey: '~p' ~n", [?MODULE, ?LINE, RequestKey]),
+            Result = cipher:sign_xml(Xml, RequestKey),
+            io:format("~p ~p Result: '~p' ~n", [?MODULE, ?LINE, Result]),
+            {ok, Result};
+        false ->
+            io:format("~p ~p false: '~p' ~n", [?MODULE, ?LINE, false]),
+            {ok, Xml}
+    end.
+
+-spec verify_signature(binary(), proplists:proplist(), string()) ->
+        {ok, proplists:proplist()} |
+        {error, integer(), term()}.
+verify_signature(Xml, PList, If) ->
+    io:format("~p ~p Xml: '~p' ~n", [?MODULE, ?LINE, Xml]),
+    case should_be_signed(PList) of
+        true ->
+            IncomingKey = ifport:incoming_interface_key(If),
+            OutgoingKey = ifport:outgoing_interface_key(If),
+            OkFun = fun(_) -> {ok, PList} end,
+            ErrorFun =
+                fun(Res, ErrorMsg) ->
+                    io:format("~p ~p Res: '~p' ~n", [?MODULE, ?LINE, Res]),
+                    io:format("~p ~p ErrorMsg: '~p' ~n", [?MODULE, ?LINE, ErrorMsg]),
+                    ips_log:log(bad_signature, [If, Xml]),
+                    counter:increment({?MESSAGES_RECEIVED_INVALID_MAC, If}),
+                    {error, ?FNC_MACFAIL, Xml}
+                end,
+            fps_signature:check_key(undefined, Xml, {IncomingKey, OutgoingKey},
+                                    "//", OkFun, ErrorFun);
+        false ->
+            {ok, PList}
+    end.
+
+%%==============================================================================
+%% Internal functions
+%%==============================================================================
+
+merge_additional_fields({K, V}, [{additionalInfo, Additionals} = A  | KVs]) ->
+    case get_additional_field(K) of
+        error -> [A, {K, V} | KVs];
+        Key-> [{additionalInfo, [{Key, V} | Additionals]} | KVs]
+    end.
+
+get_additional_field(Key0) ->
+    Key = a2bin(Key0),
+    case binary:split(Key, <<"_">>) of
+        [_, Name] ->
+            b2atom(Name);
+        _ ->
+            error
+    end.
+
+a2bin(V) ->
+    list_to_binary(atom_to_list(V)).
+
+b2atom(V) ->
+    list_to_atom(binary_to_list(V)).
+
+
+field2additional(Name) ->
+    list_to_atom("additionalInfo_" ++ atom_to_list(Name)).
+
+-spec should_be_signed(proplists:proplist()) -> boolean().
+should_be_signed(Msg) ->
+    not lists:member(type(Msg), not_signed_message_types()).
+
+not_signed_message_types() ->
+    [].
+
+type(Msg) ->
+    case lists:keyfind(mtid, 1, Msg) of
+        {_, MT} ->
+            MT;
+        _ ->
+            throw(not_found)
+    end.
+
+
+
+-module(msg_transformer_signature_lib_tests).
+
 -include_lib("eunit/include/eunit.hrl").
 
-get_tag_types1_test() ->
-    Types = get_tag_types('FinInstnId', ["head", "ct"]),
-    E = [{'ct:FinInstnId', 'ct:FinancialInstitutionIdentification7', 'ct:BranchAndFinancialInstitutionIdentification4'},
-         {'head:FinInstnId', 'head:FinancialInstitutionIdentification8', 'head:BranchAndFinancialInstitutionIdentification5'}],
-    ?assertEqual(E, Types).
+decode_additional_test() ->
+    Input = [{additionalInfo_mtid, v1},
+             {field1, v2},
+             {additionalInfo_processingCode, v3},
+             {field2, v4}],
+    Expected = [{additionalInfo, [{processingCode, v3}, {mtid, v1}]},
+                {field2, v4},
+                {field1, v2}],
+    ?assertEqual(Expected,
+                 msg_transformer_signature_lib:decode_additional_fields(Input)).
 
-get_tag_types2_test() ->
-    Types = get_tag_types('FIId', ["head"]),
-    E = [{'head:FIId', 'head:BranchAndFinancialInstitutionIdentification5', 'head:Party9Choice'}],
-    ?assertEqual(E, Types).
-
-get_type_tags1_test() ->
-    Tags = lists:usort(get_type_tags('head:Party9Choice', true)),
-    E = lists:usort([{'head:Fr', 'head:Party9Choice', 'head:BusinessApplicationHeader1'},
-                     {'head:To', 'head:Party9Choice', 'head:BusinessApplicationHeader1'},
-                     {'head:Fr', 'head:Party9Choice', 'head:BusinessApplicationHeaderV01'},
-                     {'head:To', 'head:Party9Choice', 'head:BusinessApplicationHeaderV01'}]),
-    ?assertEqual(E, Tags).
-
-get_type_tags2_test() ->
-    Tags = get_type_tags('head:FinancialInstitutionIdentification8', true),
-    E = [{'head:FinInstnId', 'head:FinancialInstitutionIdentification8',
-          'head:BranchAndFinancialInstitutionIdentification5'}],
-    ?assertEqual(E, Tags).
-
-get_type_parents1_test() ->
-    Parents = lists:usort(get_type_parents('head:Party9Choice')),
-    ?assertEqual(Parents, ['head:BusinessApplicationHeader1',
-                           'head:BusinessApplicationHeaderV01']).
-
-get_path_ns1_test() ->
-    Path = get_path_ns(in, [direct_debit], 'FinInstnId', ['head:Fr']),
-    E = ['head:FinInstnId','head:FIId', 'head:Fr'],
-    ?assertEqual(E, Path).
-
-get_path_ns2_test() ->
-    Path = get_path_ns(in, [direct_debit], 'AppHdr', []),
-    E = ['AppHdr', 'Message'],
-    ?assertEqual(E, Path).
-
-get_path_ns3_test() ->
-    Path = get_path_ns(out, [direct_debit], 'AppHdr', ['Message']),
-    E = ['AppHdr', 'Message'],
-    ?assertEqual(E, Path).
-
-get_path_ns4_test() ->
-    Path = get_path_ns(out, [direct_debit], 'Message', []),
-    E = ['Message'],
-    ?assertEqual(E, Path).
-
-get_path_ns5_test() ->
-    Path = get_path_ns(out, [credit_transfer], 'Cd',
-                       ['ct:ClrSys','ct:SttlmInf','ct:GrpHdr',
-                        'ct:FIToFICstmrCdtTrf','CreditTransfer','Message']),
-    E = ['ct:Cd', 'ct:ClrSys','ct:SttlmInf','ct:GrpHdr', 'ct:FIToFICstmrCdtTrf',
-         'CreditTransfer','Message'],
-    ?assertEqual(E, Path).
-
-get_path_ns6_test() ->
-    Path = get_path_ns(out, [mac_mismatch], 'CreDt', ['AppHdr']),
-    E = ['head:CreDt', 'AppHdr'],
-    ?assertEqual(E, Path).
-
-get_path_ns7_test() ->
-    Path = get_path_ns(out, [echoResp], 're:InstgAgt', ['re:EchoResponse']),
-    E = ['re:InstgAgt', 're:EchoResponse'],
-    ?assertEqual(E, Path).
+encode_additional_test() ->
+    Input = [{additionalInfo, [{mtid, v1}, {processingCode, v3}]},
+             {field1, v2},
+             {field2, v4}],
+    Expected = [{additionalInfo_mtid, v1},
+                {additionalInfo_processingCode, v3},
+                {field1, v2},
+                {field2, v4}],
+    ?assertEqual(Expected,
+                 msg_transformer_signature_lib:encode_additional_fields(Input)).
 
 
-consult_descs_test_() ->
-    {spawn, {timeout, 20, ?_test(consult_descs())}}.
 
-consult_descs() ->
-    io:format(user, "~p ~p consult_descs: '~p' ~n", [?MODULE, ?LINE, consult_descs]),
-    main([]),
-    %% Read the contents of the files
-    {ok, _} = file:consult(?INTERNAL_ERL),
-    {ok, _} = file:consult(?EXTERNAL_ERL).
+-module(cipher_housekeep_tests).
 
--endif.
+-include_lib("eunit/include/eunit.hrl").
+-include_lib("cipher/include/cipher.hrl").
+
+-define(BASE,25500).
+-define(PORTS,lists:seq(?BASE,?BASE+2)).
+
+reload_crl_test_() ->
+    {foreachx,
+      fun(Response) ->
+              setup(Response)
+      end,
+      fun(_, InitEnv) -> cleanup(InitEnv) end,
+      [{<<1:8>>,
+        fun(_,_) -> {"Successful CRL",
+                     {timeout, 10, fun do_successful_crl/0}} end},
+       %% Set timeout value to ensure Eunit does not timeout before TCP connection timeout
+       {<<1:8>>,
+        fun(_,_) -> {"Invalid DSP port",
+                     {timeout, 20, fun do_invalid_dsp_port/0}} end},
+       {<<2:8,"RLXX","CRL not found">>,
+        fun(_,_) -> {"DSP returns error",
+                     {timeout, 10, fun do_dsp_error/0}} end},
+       {<<2:8,"RLXX">>,
+        fun(_,_) -> {"DSP returns error without description",
+                     {timeout, 10, fun do_dsp_error_no_desc/0}} end},
+       {<<3:8>>,
+        fun(_,_) -> {"DSP returns invalid error code",
+                     {timeout, 10, fun do_dsp_invalid_error/0}} end}
+      ]}.
+
+do_successful_crl() ->
+    application:set_env(cipher,dsp_info,[{dsp,dsp_1,"localhost",?BASE,2},
+                                         {dsp,dsp_2,"localhost",?BASE+1,2},
+                                         {dsp,dsp_3,"localhost",?BASE+2,2}]),
+    ?assertMatch([true,true,true],cipher_housekeep:reload_crl()).
+
+do_invalid_dsp_port() ->
+    application:set_env(cipher,dsp_info,[{dsp,dsp_1,"localhost",?BASE,1},
+                                         {dsp,dsp_2,"localhost",?BASE-1,1},
+                                         {dsp,dsp_3,"localhost",?BASE+2,1}]),
+    ?assertMatch([true,false,true],cipher_housekeep:reload_crl()),
+    meck:unload(ips_log).
+
+
+do_dsp_error() ->
+    application:set_env(cipher,dsp_info,[{dsp,dsp_1,"localhost",?BASE,1},
+                                         {dsp,dsp_2,"localhost",?BASE+1,1},
+                                         {dsp,dsp_3,"localhost",?BASE+2,1}]),
+    ?assertMatch([false,false,false],cipher_housekeep:reload_crl()),
+    meck:unload(ips_log).
+
+do_dsp_error_no_desc() ->
+    application:set_env(cipher,dsp_info,[{dsp,dsp_1,"localhost",?BASE,1},
+                                         {dsp,dsp_2,"localhost",?BASE+1,1},
+                                         {dsp,dsp_3,"localhost",?BASE+2,1}]),
+    ?assertMatch([false,false,false],cipher_housekeep:reload_crl()),
+    meck:unload(ips_log).
+
+do_dsp_invalid_error() ->
+    application:set_env(cipher,dsp_info,[{dsp,dsp_1,"localhost",?BASE,1},
+                                         {dsp,dsp_2,"localhost",?BASE+1,1},
+                                         {dsp,dsp_3,"localhost",?BASE+2,1}]),
+    ?assertMatch([false,false,false],cipher_housekeep:reload_crl()),
+    meck:unload(ips_log).
+
+setup(Response) ->
+    InitEnv = std_application:init_env(),
+    meck:new(ips_log, [passthrough]),
+    meck:expect(ips_log, start, 0, ok),
+    meck:expect(ips_log,log,fun(_,_) ->ok end),
+    application:set_env(ips_log, ips_logsettings, []),
+    application:set_env(ips_log, active_categories, []),
+    start_listeners(?PORTS,Response),
+    InitEnv.
+
+cleanup(InitEnv) ->
+    application:stop(ips_log),
+    meck:unload(),
+    stop_listeners(?PORTS),
+    std_application:restore_env(InitEnv).
+
+start_listeners(Ports, Response) ->
+    Self = self(),
+    lists:map(
+      fun(Port) ->
+	      Ref = make_ref(),
+	      spawn(
+		fun() ->
+			register(listener_name(Port),self()),
+			{ok,Sock} = gen_tcp:listen(Port,[{reuseaddr,true},binary]),
+			Self ! {started,Ref},
+			{ok,AS} = gen_tcp:accept(Sock),
+			receive
+			    {tcp,AS,_ } ->
+				DataLen = erlang:byte_size(Response),
+				gen_tcp:send(AS,binary:list_to_bin([<<85:8>>,
+								    <<DataLen:32>>,
+								    Response])),
+				receive
+				    {From,DieRef,die} ->
+					unregister(listener_name(Port)),
+					gen_tcp:close(AS),
+					gen_tcp:close(Sock),
+					From ! {DieRef,dying}
+				end;
+			    {From,DieRef,die} ->
+				unregister(listener_name(Port)),
+				gen_tcp:close(AS),
+				gen_tcp:close(Sock),
+				From ! {DieRef,dying}
+			end
+		end),
+	      receive
+		  {started,Ref} ->
+		      ok
+	      end
+      end,Ports).
+
+stop_listeners(Ports) ->
+    lists:map(
+      fun(Port) ->
+	      Ref = make_ref(),
+	      listener_name(Port) ! {self(),Ref,die},
+	      receive
+		  {Ref,dying} ->
+		      ok
+	      after 100 ->
+		      exit(whereis(listener_name(Port)),kill)
+	      end
+      end,Ports).
+
+
+listener_name(Port) ->
+    list_to_atom("listener_on_port_"++integer_to_list(Port)).
+
+
+
+-module(cipher_housekeep).
+
+-include("cipher.hrl").
+-export([reload_crl/0]).
+
+-define(COMMAND_RELOAD_CRL,0).
+
+-spec(reload_crl() -> [true|false]).
+reload_crl() ->
+    {ok, DSPs} = application:get_env(cipher,dsp_info),
+    [reload_crl({Host, Port}) || {dsp, _, Host, Port, _} <- DSPs].
+
+-spec(reload_crl({any(),any()}) -> true | false).
+reload_crl(HsmConn={IP,Port}) ->
+    case send_reload_crl(HsmConn) of
+        ok ->
+            true;
+        {dsp_error, Code, Desc} ->
+            Text = lists:flatten(io_lib:format("DSP returned code ~s (~s)",[Code,Desc])),
+            ips_log:log(reload_crl_error,[IP,Port,Text]),
+            false;
+        {dsp_error, X} ->
+            Text = lists:flatten(io_lib:format("DSP returned invalid response ~p",[X])),
+            ips_log:log(reload_crl_error,[IP,Port,Text]),
+            false;
+        {error, Reason} ->
+            ips_log:log(reload_crl_error,[IP,Port,Reason]),
+            false
+    end.
+
+-spec(send_reload_crl({any(),any()}) -> ok | {ok, any()} | {error, any()}).
+send_reload_crl({IP,Port}) ->
+    Msg = sp_interface:encode(housekeeping,0,<<?COMMAND_RELOAD_CRL>>),
+    case gen_tcp:connect(IP,Port,[{active,once},binary]) of
+	{ok,Sock} ->
+            Res = case cipher_common:send_and_receive(Sock,Msg) of
+                      {ok, <<85:8,1:32,1:8>>} ->
+                        ok;
+                      {ok, <<85:8,_Size:32,2:8,ErrorCode:4/binary,ErrorDesc/binary>>} ->
+                          {dsp_error,binary_to_list(ErrorCode),binary_to_list(ErrorDesc)};
+                      {ok, <<85:8,_Size:32,2:8,ErrorCode:4/binary>>} ->
+                          {dsp_error,binary_to_list(ErrorCode),""};
+                      X ->
+                          {dsp_error,X}
+                  end,
+            catch gen_tcp:close(Sock),
+            Res;
+        {error, Reason}  ->
+            {error, Reason}
+    end.
+
+
+
+
+
+
+
+
+
+
