@@ -1,561 +1,895 @@
--module(check_verify_signature).
--export([start/0]).
-
--include("/home/tothlac/bin/flog.hrl").
--include_lib("fpsutils/include/dbrecords.hrl").
--include_lib("fpsutils/include/fpscodes.hrl").
--include_lib("eunit/include/eunit.hrl").
--include_lib("ifport/include/ifport.hrl").
--include_lib("misctab/include/misc.hrl").
-
--define(ECHO_FILE, "xml_echo_request_with_sign.xml").
--define(FORMAT, {iso20022_tch, 1}).
-
-
--define(LIB, msg_transformer_signature_lib).
-
-start() ->
-    start_apps([sasl, elogger, ips_log, counting, msg_transformer, mnesia, ifport]),
-    timer:sleep(1000),
-    verify_signature().
-
-verify_signature() ->
-    {ok, Bin} = file:read_file(?ECHO_FILE),
-    {ok, Res, _} =  mt:to_ipsmsg_proplist(?FORMAT, Bin),
-    PropList = ?LIB:decode_additional_fields(Res),
-    io:format("~p ~p PropList: '~p' ~n", [?MODULE, ?LINE, PropList]),
-    create_table(),
-    check_key(),
-    case msg_transformer_signature_lib:verify_signature(Bin, PropList, "0012") of
-        {ok, _} ->
-            IpsMsg = dbutils:'#set-ipsmsg'(PropList, #ipsmsg{}),
-            io:format("~p ~p IpsMsg: '~p' ~n", [?MODULE, ?LINE, IpsMsg]),
-            IpsMsg;
-        {error, _ErrorCode, _Original} = Error ->
-            io:format("~p ~p Error: '~p' ~n", [?MODULE, ?LINE, Error])
-    end.
-
-start_apps([]) -> ok;
-start_apps([App | Rest]) ->
-    application:start(App),
-    start_apps(Rest).
-
-create_table() ->
-    mnesia:create_table(ifport, [{attributes, record_info(fields, ifport)}]),
-    mnesia:create_table(misc, [{attributes, record_info(fields, misc)}]),
-    mnesia:wait_for_tables([ifport, misc], timer:minutes(1)),
-    IPort =
-        #ifport{bank = "0012",
-                vclock = [{'4n1@ipap628',{1,509477369}}],
-                name = "Bank 12",
-                transport = sock_act,
-                params = [{port,15007},
-                          {incoming_key,{2, "CN=rsa2,OU=ips,O=vocalink,L=rickmansworth,ST=Unknown,C=uk"}}],
-                fmt = iso20022},
-    Res = mnesia:transaction(fun() -> mnesia:write(IPort) end),
-    io:format("~p ~p Res: '~p' ~n", [?MODULE, ?LINE, Res]),
-    CSKey = #misc{key = currentsessionkey,
-                  vclock = [{tnode@ipap628,{1,509477402}}],
-                  data = {0,"0"}},
-    Res2 = mnesia:transaction(fun() -> mnesia:write(CSKey) end),
-    io:format("~p ~p Res2: '~p' ~n", [?MODULE, ?LINE, Res2]).
-
-
-check_key() ->
-    Res1 = ifport:incoming_interface_key("0012"),
-    io:format("~p ~p Res1: '~p' ~n", [?MODULE, ?LINE, Res1]),
-    try
-        Res2 = ifport:outgoing_interface_key("0012"),
-        io:format("~p ~p Res2: '~p' ~n", [?MODULE, ?LINE, Res2])
-    catch Error:Reason ->
-        Stack = erlang:get_stacktrace(),
-        io:format("~p ~p {Error, Reason, Stack}: '~p' ~n", [?MODULE, ?LINE, {Error, Reason, Stack}])
-    end.
-
-
-
-
-
--module(check_ensure_signature).
--export([start/0]).
-
--include("/home/tothlac/bin/flog.hrl").
--include_lib("fpsutils/include/dbrecords.hrl").
--include_lib("eunit/include/eunit.hrl").
--include_lib("ifport/include/ifport.hrl").
--include_lib("misctab/include/misc.hrl").
-
--define(ECHO_FILE, "xml_171.txt").
--define(FORMAT, {iso20022_tch, 1}).
--define(LIB, msg_transformer_signature_lib).
-
--define(ECHO_PLIST,
-    [
-     {mtid,"9804"},
-     {functionCode,"831"},
-     {txid,"TXID000"},
-     {bencredinst,"BANK"},
-     {sndfpinst,"SWITCH"},
-     {infotext,"Infotext"},
-     {msgid,"MsgId"},
-     {additionalInfo,[{'BizMsgIdr',"BizId"}]},
-     {dateLocalTransaction,{1455,806010,286561}}
-%    {additionalInfo_sndInst,"BNPASGSG001"},
-%    {sndfpinst,"BNPASGSG"},
-%    {additionalInfo_BizMsgIdr, "B20120518BNPASGSGHAA0004786"},
-%    {additionalInfo_CreDt,"2012-05-18T14:14:47Z"},
-%    {'MsgDefIdr',"admn.005.001.01"},
-%    {msgid,"20120518141447BNPASGSGD61UBZ2TKM"},
-%    {txid,"20120518BNPASGSGHAD0000116"},
-     %    B
-%    {bencredinst,"BNPASGSG"},
-%    {dateLocalTransaction,"2012-05-18T14:14:47.000"}
-    ]).
-
-start() ->
-    start_apps([sasl, elogger, ips_log, counting, msg_transformer, mnesia, cipher]),
-    timer:sleep(1000),
-    set_envs(envs()),
-    create_table(),
-    io:format("Connections ~p\n", [msg_transformer_manager:started_connections()]),
-    ensure_signature().
-
-ensure_signature() ->
-    PropList = ?LIB:decode_additional_fields(?ECHO_PLIST),
-    io:format("~p ~p PropList: '~p' ~n", [?MODULE, ?LINE, PropList]),
-    Xml = user_default:to_xml(PropList),
-    io:format("~p ~p Xml: '~p' ~n", [?MODULE, ?LINE, Xml]),
-
-    SignedXml =  msg_transformer_signature_lib:ensure_signed(
-                        Xml, ?ECHO_PLIST, "0012"),
-    io:format("~p ~p SignedXml: '~p' ~n", [?MODULE, ?LINE, SignedXml]),
-    SignedXml.
-
-create_table() ->
-    mnesia:create_table(ifport, [{attributes, record_info(fields, ifport)}]),
-    mnesia:create_table(misc, [{attributes, record_info(fields, misc)}]),
-    mnesia:wait_for_tables([ifport, misc], timer:minutes(1)),
-    IPort =
-        #ifport{bank = "0012",
-                vclock = [{'4n1@ipap628',{1,509477369}}],
-                name = "Bank 12",
-                transport = sock_act,
-                params = [{port,15007},
-                          {incoming_key,{2, "CN=rsa2,OU=ips,O=vocalink,L=rickmansworth,ST=Unknown,C=uk"}}],
-                fmt = iso20022},
-    Res = mnesia:transaction(fun() -> mnesia:write(IPort) end),
-    io:format("~p ~p Res: '~p' ~n", [?MODULE, ?LINE, Res]),
-    CSKey = #misc{key = currentsessionkey,
-                  vclock = [{tnode@ipap628,{1,509477402}}],
-                  data = {0,"0"}},
-    Res2 = mnesia:transaction(fun() -> mnesia:write(CSKey) end),
-    io:format("~p ~p Res2: '~p' ~n", [?MODULE, ?LINE, Res2]).
-
-start_apps([]) -> ok;
-start_apps([App | Rest]) ->
-    Res = application:start(App),
-    io:format("~p ~p {App, Res}: '~p' ~n", [?MODULE, ?LINE, {App, Res}]),
-    start_apps(Rest).
-
-set_envs(Envs) ->
-    [set_envs(App, AppEnvs) || {App, AppEnvs} <- Envs].
-
-set_envs(App, Envs) ->
-    [application:set_env(App, K, V) || {K, V} <- Envs].
-
-envs() ->
-    [{ifport, [{key_info_tags, {"<A>", "</A>"}}]},
-     {cipher, [{max_queue_size, 2000},
-               {request_timeout, 5000},
-               {request_attempts, 4},
-               {recv_timeout,1800},
-               {conn_timeout,2000},
-               {dsp_info,
-                   [{dsp,dsp1,"localhost",25432,2},
-                    {dsp,dsp2,"localhost",25433,2},
-                    {dsp,dsp3,"localhost",25434,2}]}]}].
-
-
 %%-------------------------------------------------------------------
-%%% @copyright (C) 2016, Vocalink
+%%% @copyright (C) 2010, Vocalink
 %%% @doc
-%%% Library functions to validate/generate signatures on incoming/outgoing
-%%% messages.
+%%% Workflow functions for incoming and outgoing messages.
 %%% @end
 %%%-------------------------------------------------------------------
+-module(message_handler).
 
--module(msg_transformer_signature_lib).
+-export([incoming_message/5]).
+-export([incoming_iso20022/6]).
+-export([outgoing_message/2,
+            outgoing_snm_message/2,
+            return_message/2,
+            message_to_list/1]).
 
+-export([conv_out/3]).
+
+-include_lib("fps/include/fps.hrl").
 -include_lib("fpsutils/include/fpscodes.hrl").
+-include_lib("fpsutils/include/dbrecords.hrl").
 -include_lib("counting/include/global_counters.hrl").
+-include_lib("saf/include/saf.hrl").
+-include_lib("raw_log/include/raw_log.hrl").
+-include("/home/tothlac/bin/flog.hrl").
 
--export([encode_additional_fields/1,
-         decode_additional_fields/1,
-         ensure_signed/3,
-         verify_signature/3]).
+-define(MAC_THRESOLD, 1000).
+-define(TRACE(X,Y),error_logger:info_msg(X,Y)).
 
-%%==============================================================================
-%% API
-%%==============================================================================
+%-define(TRACE(X,Y),ok).
 
-%%--------------------------------------------------------------------
-%% @doc
-%% Collect the values of the additionalInfo values, which is returned
-%% from Transformer in the following form:
-%% [{additionalInfo_mtid, "something"},
-%%  {additionalInfo_processingCode, "processing_code"}]
-%%
-%%  This should be merged into one proplist:
-%%  [{additionalInfo, [{mtid, "something"},
-%%                     {processingCode, "processing_code"}]}]
-%% @end
-%%--------------------------------------------------------------------
--spec decode_additional_fields(TransformerPList :: proplists:proplist()) ->
-            proplists:proplist().
-decode_additional_fields(TransformerPList) ->
-    lists:foldl(fun merge_additional_fields/2,
-                [{additionalInfo, []}], TransformerPList).
+-define(LOG_DEBUG(Module, Line, TxId, Format, Args), ips_log:log(message_handler_debug,
+                 [?MODULE, ?LINE, TxId, lists:flatten(io_lib:format(Format, Args))])).
 
 %%--------------------------------------------------------------------
 %% @doc
-%% Write the values stored in additionalInfo into several items using the
-%% following logic:
-%%
-%%  [{additionalInfo, [{mtid, "something"},
-%%                     {processingCode, "processing_code"}]}]
-%%
-%% ->
-%% [{additionalInfo_mtid, "something"},
-%%  {additionalInfo_processingCode, "processing_code"}]
-%%
+%% Handles the incoming binary message.
 %% @end
 %%--------------------------------------------------------------------
--spec encode_additional_fields(PropList :: proplists:proplist()) ->
-            proplists:proplist().
-encode_additional_fields(PropList) ->
-    case lists:keyfind(additionalInfo, 1, PropList) of
-        false ->
-            PropList;
-        {_, Additionals} = AdditionalTuple ->
-            AdditionalFields =
-                [{field2additional(K), V} || {K, V} <- Additionals],
-            AdditionalFields ++ (PropList -- [AdditionalTuple])
-    end.
-
--spec ensure_signed(binary(), proplists:proplist(), string()) ->
-            {ok, binary()} | {error, term()}.
-ensure_signed(Xml, PList, If) ->
-    case should_be_signed(PList) of
-        true ->
-            io:format("~p ~p true: '~p' ~n", [?MODULE, ?LINE, true]),
-            IncomingKey = ifport:incoming_interface_key(If),
-            io:format("~p ~p IncomingKey: '~p' ~n", [?MODULE, ?LINE, IncomingKey]),
-            OutgoingKey = ifport:outgoing_interface_key(If),
-            io:format("~p ~p OutgoingKey: '~p' ~n", [?MODULE, ?LINE, OutgoingKey]),
-            RequestKey = fps_signature:request_signature_key({IncomingKey, OutgoingKey}),
-            io:format("~p ~p RequestKey: '~p' ~n", [?MODULE, ?LINE, RequestKey]),
-            Result = cipher:sign_xml(Xml, RequestKey),
-            io:format("~p ~p Result: '~p' ~n", [?MODULE, ?LINE, Result]),
-            {ok, Result};
-        false ->
-            io:format("~p ~p false: '~p' ~n", [?MODULE, ?LINE, false]),
-            {ok, Xml}
-    end.
-
--spec verify_signature(binary(), proplists:proplist(), string()) ->
-        {ok, proplists:proplist()} |
-        {error, integer(), term()}.
-verify_signature(Xml, PList, If) ->
-    io:format("~p ~p Xml: '~p' ~n", [?MODULE, ?LINE, Xml]),
-    case should_be_signed(PList) of
-        true ->
-            IncomingKey = ifport:incoming_interface_key(If),
-            OutgoingKey = ifport:outgoing_interface_key(If),
-            OkFun = fun(_) -> {ok, PList} end,
-            ErrorFun =
-                fun(Res, ErrorMsg) ->
-                    io:format("~p ~p Res: '~p' ~n", [?MODULE, ?LINE, Res]),
-                    io:format("~p ~p ErrorMsg: '~p' ~n", [?MODULE, ?LINE, ErrorMsg]),
-                    ips_log:log(bad_signature, [If, Xml]),
+-spec(incoming_message(binary(), string(), pid(), term(),
+              [{atom(),term()}]) ->  ok).
+incoming_message(Bin, If, Pid, Time, MsgProp) ->
+    Format = ifport:get_format(If),
+    incoming_message(Format,Bin,If, Pid, Time, MsgProp).
+-spec(incoming_message(atom(), binary(), string(), pid(), term(),
+               [{atom(),term()}]) ->  ok).
+incoming_message(iso8583, Bin, If, Pid, Time, MsgProp) ->
+    {Fin, _} = fpscache:get_convfns({iso8583,ci,1}),
+    try Fin(Bin) of
+    {Msg, Type} ->
+        %% RAWLOG
+        raw_log:write([{raw_direction, in}, {raw_bankcode, If},
+               {raw_type, Type}, {raw_status, ?RAW_VALID},
+               {raw_txid, proplists:get_value(txid, Msg)},
+               {raw_msgid, fpsutils:get_outgoing_message_id(Msg)},
+               {raw_nm_txns, fpsutils:get_number_of_transactions(Msg)},
+               {raw_orig_msgid, fpsutils:get_original_message_id(Msg)},
+               {raw_createdtimestamp, proplists:get_value(transmissionDateAndTime, Msg)},
+               {raw_format, iso8583}, {raw_binary, Bin} | MsgProp]),
+        case check_mac(fpsutils:is_macneeded(Msg), Bin, If) of
+        {ok,Bin} ->
+            incoming_proplist(Msg, If, Pid, Time, MsgProp);
+        {error, Error} ->
+            ips_log:log(Error,[If]),
                     counter:increment({?MESSAGES_RECEIVED_INVALID_MAC, If}),
-                    {error, ?FNC_MACFAIL, Xml}
-                end,
-            fps_signature:check_key(undefined, Xml, {IncomingKey, OutgoingKey},
-                                    "//", OkFun, ErrorFun);
-        false ->
-            {ok, PList}
+                    %% Jim S confirmed that we should use the same
+                    %% function code for bad MAC and HSM unavailable.
+            admin_to_submitter(Bin, If, Pid, ?FNC_MACFAIL, MsgProp)
+        end
+    catch
+        E:R ->
+        %% RAWLOG
+        raw_log:write([{raw_direction, in}, {raw_bankcode, If},
+               {raw_type, ""},
+               {raw_status, ?RAW_CANT_PARSE}, {raw_txid, ""},
+               {raw_msgid, ""}, {raw_format, iso8583},
+               {raw_nm_txns, ""},
+               {raw_orig_msgnm, ""},
+               {raw_orig_msgid, ""},
+               {raw_binary, Bin} | MsgProp]),
+        ips_log:log(unparsable_message,[If]),
+        Stacktrace = erlang:get_stacktrace(),
+        error_logger:error_report(
+          [{iso8583_incoming_conversion, Bin},
+           {class, E},
+           {reason, R},
+           {stacktrace, Stacktrace},
+           {interface, If}]),
+        counter:increment({?MESSAGES_RECEIVED_INVALID, If}),
+        admin_to_submitter(Bin, If, Pid, ?FNC_CANTPARSE, MsgProp)
+    end;
+incoming_message(iso20022_bcsis_XXX,  Bin, If, Pid, Time, MsgProp) ->
+    {Fin, _} = fpscache:get_convfns({iso20022_bcsis,1}),
+    try Fin(Bin) of
+    {Msg, Type} ->
+        %% RAWLOG
+        raw_log:write([{raw_direction, in}, {raw_bankcode, If},
+               {raw_type, Type}, {raw_status, ?RAW_VALID},
+               {raw_txid, proplists:get_value(txid, Msg)},
+               {raw_msgid, fpsutils:get_outgoing_message_id(Msg)},
+               {raw_nm_txns, fpsutils:get_number_of_transactions(Msg)},
+               {raw_orig_msgid, fpsutils:get_original_message_id(Msg)},
+               {raw_createdtimestamp, proplists:get_value(transmissionDateAndTime, Msg)},
+               {raw_format, iso20022_bcsis}, {raw_binary, Bin} | MsgProp]),
+        ok = custom_handler(Msg, Type, If),
+        IPSPList = msg_transformer_signature_lib:decode_additional_fields(Msg),
+        case msg_transformer_signature_lib:verify_signature(Bin, IPSPList, If) of
+            {ok, _} ->
+                incoming_proplist(Msg, If, Pid, Time, MsgProp);
+            {error, _Code, _Original} = Error ->
+                throw(Error)
+        end
+    catch
+        E:R ->
+        %% RAWLOG
+        raw_log:write([{raw_direction, in}, {raw_bankcode, If},
+               {raw_type, ""},
+               {raw_status, ?RAW_CANT_PARSE}, {raw_txid, ""},
+               {raw_msgid, ""}, {raw_format, iso20022_bcsis},
+               {raw_nm_txns, ""},
+               {raw_orig_msgnm, ""},
+               {raw_orig_msgid, ""},
+               {raw_binary, Bin} | MsgProp]),
+        ips_log:log(unparsable_message,[If]),
+        Stacktrace = erlang:get_stacktrace(),
+        error_logger:error_report(
+          [{transformer_incoming_conversion, Bin},
+           {class, E},
+           {reason, R},
+           {stacktrace, Stacktrace},
+           {interface, If}]),
+        counter:increment({?MESSAGES_RECEIVED_INVALID, If}),
+        admin_to_submitter(Bin, If, Pid, ?FNC_CANTPARSE, MsgProp)
+    end;
+
+incoming_message(iso20022_bcsis,  Bin, If, Pid, Time, MsgProp) ->
+    incoming_iso20022_bcsis(parseMessage_bcsis(Bin, If), If, Pid, Time, MsgProp, Bin);
+
+incoming_message(iso20022,  Bin, If, Pid, Time, MsgProp) ->
+    incoming_iso20022(parseMessage(Bin, If), If, Pid, Time, MsgProp, Bin).
+
+
+parseMessage(Bin, Bank) ->
+    try iso20022conv:scan(Bin) of
+        {ok, Parse, _} ->
+            Start = os:timestamp(),
+            Ret = verify_signature({ok, Parse}, Bin, Bank),
+            Diff = timer:now_diff(os:timestamp(), Start),
+            ?LOG_DEBUG(?MODULE, ?LINE, undefined, "verify_signature took ~p", [Diff]),
+            Ret;
+        {error, _Reason} ->
+            counter:increment({?MESSAGES_RECEIVED_INVALID, Bank}),
+        ips_log:log(unparsable_message,[Bank, Bin]),
+            {error, ?FNC_CANTPARSE, Bin}
+    catch
+        E:R ->
+        error_logger:error_report(
+          [{amqp_fault_from_interface, Bin},
+           {class, E},
+           {reason, R},
+           {stacktrace, erlang:get_stacktrace()},
+           {interface, Bank}]),
+        ips_log:log(unparsable_message,[Bank, Bin]),
+        counter:increment({?MESSAGES_RECEIVED_INVALID, Bank}),
+        {error, ?FNC_CANTPARSE, Bin}
     end.
 
-%%==============================================================================
-%% Internal functions
-%%==============================================================================
-
-merge_additional_fields({K, V}, [{additionalInfo, Additionals} = A  | KVs]) ->
-    case get_additional_field(K) of
-        error -> [A, {K, V} | KVs];
-        Key-> [{additionalInfo, [{Key, V} | Additionals]} | KVs]
+parseMessage_bcsis(Bin, Bank) ->
+    {Fin, _} = fpscache:get_convfns({iso20022_bcsis,1}),
+    try Fin(Bin) of
+        {Msg, Type} ->
+            Start = os:timestamp(),
+            Ret = msg_transformer_signature_lib:verify_signature(Bin, Msg, Bank),
+            Diff = timer:now_diff(os:timestamp(), Start),
+            ?LOG_DEBUG(?MODULE, ?LINE, undefined, "verify_signature took ~p", [Diff]),
+            case Ret of
+                {ok, _MsgAgain} ->
+                    {ok, Msg, Type};
+                _Error ->
+                    Ret
+            end
+        %;{error, _Reason} ->
+        %    counter:increment({?MESSAGES_RECEIVED_INVALID, Bank}),
+        %    ips_log:log(unparsable_message,[Bank, Bin]),
+        %    {error, ?FNC_CANTPARSE, Bin}
+    catch
+        E:R ->
+            error_logger:error_report(
+              [{amqp_fault_from_interface, Bin},
+               {class, E},
+               {reason, R},
+               {stacktrace, erlang:get_stacktrace()},
+               {interface, Bank}]),
+            ips_log:log(unparsable_message,[Bank, Bin]),
+            counter:increment({?MESSAGES_RECEIVED_INVALID, Bank}),
+            {error, ?FNC_CANTPARSE, Bin}
     end.
 
-get_additional_field(Key0) ->
-    Key = a2bin(Key0),
-    case binary:split(Key, <<"_">>) of
-        [_, Name] ->
-            b2atom(Name);
+verify_signature({ok, ErlsomRecord} = ParseResult, Bin, Bank) ->
+    Keys = {ifport:incoming_interface_key(Bank),
+        ifport:outgoing_interface_key(Bank)} ,
+    VerifyOkFun = fun(_) -> ParseResult end,
+    VerifyErrorFun = fun(_, _ErrorMsg) ->
+                 ips_log:log(bad_signature,[Bank, Bin]),
+                             counter:increment({?MESSAGES_RECEIVED_INVALID_MAC, Bank}),
+                             {error, ?FNC_MACFAIL, Bin}
+                     end,
+    case iso20022conv:should_be_signed(ErlsomRecord) of
+    true ->
+        fps_signature:check_key(undefined, unicode:characters_to_list(Bin), Keys, "//",
+                    VerifyOkFun, VerifyErrorFun);
+    false ->
+        ParseResult
+    end.
+
+
+check_mac(false, Bin, _If) ->
+    {ok,Bin};
+check_mac(true, Bin, If) ->
+    cipher:verify(Bin, ifport:encryption_key(If)).
+
+
+incoming_iso20022({ok, ErlsomRec},
+                  If, Pid, Time, MsgProp, Bin) ->
+    {Fin, _} = fpscache:get_convfns({iso20022,1}),
+    try msg_conv(ErlsomRec,Fin,If) of
+        {Msg, Type, Txid} ->
+        %% RAWLOG
+        raw_log:write([{raw_direction, in}, {raw_bankcode, If},
+               {raw_type, Type}, {raw_status, ?RAW_VALID},
+               {raw_txid, Txid},
+               {raw_msgid, fpsutils:get_outgoing_message_id(Msg)},
+               {raw_nm_txns, fpsutils:get_number_of_transactions(Msg)},
+               {raw_orig_msgnm, fpsutils:get_original_message_name_id(Msg)},
+               {raw_orig_msgid, fpsutils:get_original_message_id(Msg)},
+               {raw_format, iso20022},
+                           {raw_createdtimestamp, proplists:get_value('CreDt', fpsutils:get_additional_info(Msg))},
+               {raw_binary, Bin} | MsgProp]),
+            incoming_proplist(Msg, If, Pid, Time, MsgProp)
+    catch
+    {invalid_message_validation, Txid,
+         {reply_with_reason_code, RC, Error}, Msg} when is_list(Error)->
+            ips_log:log(invalid_message, [Txid, If, Error]),
+            counter:increment({?MESSAGES_RECEIVED_INVALID, If}),
+            ErrorTupleWMsg = {reply_with_reason_code, RC, Msg},
+            incoming_iso20022({error,ErrorTupleWMsg,Bin},
+                              If, Pid, Time, MsgProp, Bin),
+            {error, iso20022_incoming_conversion};
+
+        {invalid_message_validation, Txid,
+         {reply_and_raise_snmp, Error}} when is_list(Error) ->
+            ips_log:log(invalid_message,[Txid,If,Error]),
+            counter:increment({?MESSAGES_RECEIVED_INVALID, If}),
+            mq_alarm_handler:send_event(
+              {invalid_message_ignored,
+               case Txid of undefined -> "undefined"; _ -> Txid end,
+               If}),
+            incoming_iso20022({error,?FNC_CANTPARSE,Bin},
+                              If, Pid, Time, MsgProp, Bin),
+            {error, iso20022_incoming_conversion};
+
+        {invalid_message_validation, Txid, {noreply, Error}} when is_list(Error) ->
+            ips_log:log(invalid_message,[Txid,If,Error]),
+            counter:increment({?MESSAGES_RECEIVED_INVALID, If}),
+            incoming_iso20022({error,noreply,Txid,Bin},
+                              If, Pid, Time, MsgProp, Bin),
+            {error, iso20022_incoming_conversion};
+
+        {invalid_message_validation, Txid, Error} when is_list(Error) ->
+         ips_log:log(invalid_message,[Txid,If,Error]),
+        counter:increment({?MESSAGES_RECEIVED_INVALID, If}),
+        incoming_iso20022({error,?FNC_CANTPARSE,Bin},
+                              If, Pid, Time, MsgProp, Bin),
+        {error, iso20022_incoming_conversion};
+
+        {invalid_message_validation_while_parsing, Error} when is_list(Error) ->
+            ips_log:log(unparsable_message,[If,Error]),
+            counter:increment({?MESSAGES_RECEIVED_INVALID, If}),
+            incoming_iso20022({error,?FNC_CANTPARSE,Bin},
+                              If, Pid, Time, MsgProp, Bin),
+            {error, iso20022_incoming_conversion};
+
+        E:R ->
+        %% RAWLOG
+            ips_log:log(unparsable_message,[If,R]),
+            error_logger:error_report(
+              [{iso20022_incoming_conversion, ErlsomRec},
+               {class, E},
+               {reason, R},
+               {stacktrace, erlang:get_stacktrace()},
+               {interface, If}]),
+       counter:increment({?MESSAGES_RECEIVED_INVALID, If}),
+       incoming_iso20022({error,?FNC_CANTPARSE,Bin},
+                             If, Pid, Time, MsgProp, Bin),
+       {error, iso20022_incoming_conversion}
+   end;
+
+incoming_iso20022({error, {reply_with_reason_code, ReasonCode, OMsg}, _Original},
+          If, Pid, _Time, MsgProp, Bin) ->
+    %% Reject with proper response message type and action/reason code
+    raw_log:write([{raw_direction, in}, {raw_bankcode, If},
+           {raw_status, ReasonCode},
+           {raw_type, ""}, {raw_txid, ""},
+           {raw_msgid, ""}, {raw_format, iso20022},
+           {raw_nm_txns, ""},
+           {raw_orig_msgnm, ""},
+           {raw_orig_msgid, ""},
+           {raw_binary, Bin} | MsgProp]),
+    AC = ips_codes:to_external(reason_code, ReasonCode),
+    Response = [{rejection, response_with_code},
+                {send_pid, Pid},
+                {msg_properties, MsgProp}
+                %% The only types of messages answered with a response
+                %% in ifc_management, and not a reject, are
+                %% signon/signoff requests.
+                | fpsutils:make_netmgt_response_message(OMsg, AC)],
+    return_message(Response, If);
+
+incoming_iso20022({error, noreply, Txid, _Original},
+                  If, _Pid, _Time, MsgProp, Bin) ->
+      raw_log:write([{raw_direction, in}, {raw_bankcode, If},
+             {raw_status, ?RAW_CANT_PARSE},
+             {raw_type, ""}, {raw_txid, Txid},
+             {raw_msgid, ""}, {raw_format, iso20022},
+             {raw_nm_txns, ""},
+             {raw_orig_msgnm, ""},
+             {raw_orig_msgid, ""},
+             {raw_binary, Bin} | MsgProp]),
+    mq_alarm_handler:send_event({invalid_message_ignored, Txid, If}),
+    %% Do not reset echo timer
+    %% Do not return a message
+    ok;
+
+incoming_iso20022({error, ReasonCode, Original},
+                  If, Pid, _Time, MsgProp, Bin) ->
+    Type = case ReasonCode of
+           ?FNC_MACFAIL ->
+           ?RAW_INVALID_SIGNATURE;
+           ?FNC_CANTPARSE ->
+           ?RAW_CANT_PARSE
+       end,
+    raw_log:write([{raw_direction, in}, {raw_bankcode, If},
+           {raw_status, Type},
+           {raw_type, ""}, {raw_txid, ""},
+           {raw_msgid, ""}, {raw_format, iso20022},
+           {raw_nm_txns, ""},
+           {raw_orig_msgnm, ""},
+           {raw_orig_msgid, ""},
+           {raw_binary, Bin} | MsgProp]),
+    Id = fpsutils:switch_bic(),
+    AdditionalData = make_error_blob(Original),
+    Msg = [{rejection, ReasonCode},
+       {reference, fpsutils:unique_20022_refno(Id)},
+       {send_pid, Pid},
+       {additionalData, AdditionalData},
+       {msg_properties,MsgProp}],
+    return_message(fpsutils:make_outgoing_message(Msg, If), If).
+
+msg_conv(ErlsomRec,Fin,If) ->
+    {Msg,Type} = Fin(ErlsomRec),
+    custom_handler(Msg,Type,If),
+    Txid = proplists:get_value(txid, Msg),
+    {Msg, Type, Txid}.
+
+msg_conv_bcsis(Msg, Type, If) ->
+    custom_handler(Msg,Type,If),
+    Txid = proplists:get_value(txid, Msg),
+    {Msg, Type, Txid}.
+
+incoming_iso20022_bcsis({ok, Msg, Type},
+                  If, Pid, Time, MsgProp, Bin) ->
+    try msg_conv_bcsis(Msg, Type, If) of
+        {Msg, Type, Txid} ->
+        %% RAWLOG
+        raw_log:write([{raw_direction, in}, {raw_bankcode, If},
+               {raw_type, Type}, {raw_status, ?RAW_VALID},
+               {raw_txid, Txid},
+               {raw_msgid, fpsutils:get_outgoing_message_id(Msg)},
+               {raw_nm_txns, fpsutils:get_number_of_transactions(Msg)},
+               {raw_orig_msgnm, fpsutils:get_original_message_name_id(Msg)},
+               {raw_orig_msgid, fpsutils:get_original_message_id(Msg)},
+               {raw_format, iso20022},
+                           {raw_createdtimestamp, proplists:get_value('CreDt', fpsutils:get_additional_info(Msg))},
+               {raw_binary, Bin} | MsgProp]),
+            incoming_proplist(Msg, If, Pid, Time, MsgProp)
+    catch
+    {invalid_message_validation, Txid,
+         {reply_with_reason_code, RC, Error}, Msg} when is_list(Error)->
+            ips_log:log(invalid_message, [Txid, If, Error]),
+            counter:increment({?MESSAGES_RECEIVED_INVALID, If}),
+            ErrorTupleWMsg = {reply_with_reason_code, RC, Msg},
+            incoming_iso20022_bcsis({error,ErrorTupleWMsg,Bin},
+                              If, Pid, Time, MsgProp, Bin),
+            {error, iso20022_incoming_conversion};
+
+        {invalid_message_validation, Txid,
+         {reply_and_raise_snmp, Error}} when is_list(Error) ->
+            ips_log:log(invalid_message,[Txid,If,Error]),
+            counter:increment({?MESSAGES_RECEIVED_INVALID, If}),
+            mq_alarm_handler:send_event(
+              {invalid_message_ignored,
+               case Txid of undefined -> "undefined"; _ -> Txid end,
+               If}),
+            incoming_iso20022_bcsis({error,?FNC_CANTPARSE,Bin},
+                              If, Pid, Time, MsgProp, Bin),
+            {error, iso20022_incoming_conversion};
+
+        {invalid_message_validation, Txid, {noreply, Error}} when is_list(Error) ->
+            ips_log:log(invalid_message,[Txid,If,Error]),
+            counter:increment({?MESSAGES_RECEIVED_INVALID, If}),
+            incoming_iso20022_bcsis({error,noreply,Txid,Bin},
+                              If, Pid, Time, MsgProp, Bin),
+            {error, iso20022_incoming_conversion};
+
+        {invalid_message_validation, Txid, Error} when is_list(Error) ->
+         ips_log:log(invalid_message,[Txid,If,Error]),
+        counter:increment({?MESSAGES_RECEIVED_INVALID, If}),
+        incoming_iso20022_bcsis({error,?FNC_CANTPARSE,Bin},
+                              If, Pid, Time, MsgProp, Bin),
+        {error, iso20022_incoming_conversion};
+
+        {invalid_message_validation_while_parsing, Error} when is_list(Error) ->
+            ips_log:log(unparsable_message,[If,Error]),
+            counter:increment({?MESSAGES_RECEIVED_INVALID, If}),
+            incoming_iso20022_bcsis({error,?FNC_CANTPARSE,Bin},
+                              If, Pid, Time, MsgProp, Bin),
+            {error, iso20022_incoming_conversion};
+
+        E:R ->
+        %% RAWLOG
+            ips_log:log(unparsable_message,[If,R]),
+            error_logger:error_report(
+              [{iso20022_incoming_conversion, Msg},
+               {class, E},
+               {reason, R},
+               {stacktrace, erlang:get_stacktrace()},
+               {interface, If}]),
+       counter:increment({?MESSAGES_RECEIVED_INVALID, If}),
+       incoming_iso20022_bcsis({error,?FNC_CANTPARSE,Bin},
+                             If, Pid, Time, MsgProp, Bin),
+       {error, iso20022_incoming_conversion}
+   end;
+
+incoming_iso20022_bcsis({error, {reply_with_reason_code, ReasonCode, OMsg}, _Original},
+          If, Pid, _Time, MsgProp, Bin) ->
+    %% Reject with proper response message type and action/reason code
+    raw_log:write([{raw_direction, in}, {raw_bankcode, If},
+           {raw_status, ReasonCode},
+           {raw_type, ""}, {raw_txid, ""},
+           {raw_msgid, ""}, {raw_format, iso20022},
+           {raw_nm_txns, ""},
+           {raw_orig_msgnm, ""},
+           {raw_orig_msgid, ""},
+           {raw_binary, Bin} | MsgProp]),
+    AC = ips_codes:to_external(reason_code, ReasonCode),
+    Response = [{rejection, response_with_code},
+                {send_pid, Pid},
+                {msg_properties, MsgProp}
+                %% The only types of messages answered with a response
+                %% in ifc_management, and not a reject, are
+                %% signon/signoff requests.
+                | fpsutils:make_netmgt_response_message(OMsg, AC)],
+    return_message(Response, If);
+
+incoming_iso20022_bcsis({error, noreply, Txid, _Original},
+                  If, _Pid, _Time, MsgProp, Bin) ->
+      raw_log:write([{raw_direction, in}, {raw_bankcode, If},
+             {raw_status, ?RAW_CANT_PARSE},
+             {raw_type, ""}, {raw_txid, Txid},
+             {raw_msgid, ""}, {raw_format, iso20022},
+             {raw_nm_txns, ""},
+             {raw_orig_msgnm, ""},
+             {raw_orig_msgid, ""},
+             {raw_binary, Bin} | MsgProp]),
+    mq_alarm_handler:send_event({invalid_message_ignored, Txid, If}),
+    %% Do not reset echo timer
+    %% Do not return a message
+    ok;
+
+incoming_iso20022_bcsis({error, ReasonCode, Original},
+                  If, Pid, _Time, MsgProp, Bin) ->
+    Type = case ReasonCode of
+           ?FNC_MACFAIL ->
+           ?RAW_INVALID_SIGNATURE;
+           ?FNC_CANTPARSE ->
+           ?RAW_CANT_PARSE
+       end,
+    raw_log:write([{raw_direction, in}, {raw_bankcode, If},
+           {raw_status, Type},
+           {raw_type, ""}, {raw_txid, ""},
+           {raw_msgid, ""}, {raw_format, iso20022},
+           {raw_nm_txns, ""},
+           {raw_orig_msgnm, ""},
+           {raw_orig_msgid, ""},
+           {raw_binary, Bin} | MsgProp]),
+    Id = fpsutils:switch_bic(),
+    AdditionalData = make_error_blob(Original),
+    Msg = [{rejection, ReasonCode},
+       {reference, fpsutils:unique_20022_refno(Id)},
+       {send_pid, Pid},
+       {additionalData, AdditionalData},
+       {msg_properties,MsgProp}],
+    return_message(fpsutils:make_outgoing_message(Msg, If), If).
+
+custom_handler(Msg,Type,If) ->
+    case application:get_env(ifc_management, enable_custom_checks) of
+    {ok, true} ->
+        case application:get_env(ifc_management,custom_ifc_handler) of
+        {ok,Handler} ->
+                    Checks = Handler:checks(list_to_atom(Type)),
+                    ifc_common_handler:check(Checks, Msg, If);
         _ ->
-            error
+            ok
+        end;
+    _ ->
+        ok
     end.
 
-a2bin(V) ->
-    list_to_binary(atom_to_list(V)).
+-spec make_error_blob(binary()) -> binary().
+make_error_blob(Original) ->
+    OriginalWoUtf8Issues =
+        mochiutf8:valid_utf8_bytes(binary:replace(Original,
+                                                  <<"]]>">>,
+                                                  <<"]]]]><![CDATA[>">>,
+                                                  [global])),
+    <<
+      <<"<![CDATA[">>/binary,
+      OriginalWoUtf8Issues/binary,
+      <<"]]>">>/binary
+    >>.
 
-b2atom(V) ->
-    list_to_atom(binary_to_list(V)).
-
-
-field2additional(Name) ->
-    list_to_atom("additionalInfo_" ++ atom_to_list(Name)).
-
--spec should_be_signed(proplists:proplist()) -> boolean().
-should_be_signed(Msg) ->
-    not lists:member(type(Msg), not_signed_message_types()).
-
-not_signed_message_types() ->
-    [].
-
-type(Msg) ->
-    case lists:keyfind(mtid, 1, Msg) of
-        {_, MT} ->
-            MT;
-        _ ->
-            throw(not_found)
-    end.
-
-
-
--module(msg_transformer_signature_lib_tests).
-
--include_lib("eunit/include/eunit.hrl").
-
-decode_additional_test() ->
-    Input = [{additionalInfo_mtid, v1},
-             {field1, v2},
-             {additionalInfo_processingCode, v3},
-             {field2, v4}],
-    Expected = [{additionalInfo, [{processingCode, v3}, {mtid, v1}]},
-                {field2, v4},
-                {field1, v2}],
-    ?assertEqual(Expected,
-                 msg_transformer_signature_lib:decode_additional_fields(Input)).
-
-encode_additional_test() ->
-    Input = [{additionalInfo, [{mtid, v1}, {processingCode, v3}]},
-             {field1, v2},
-             {field2, v4}],
-    Expected = [{additionalInfo_mtid, v1},
-                {additionalInfo_processingCode, v3},
-                {field1, v2},
-                {field2, v4}],
-    ?assertEqual(Expected,
-                 msg_transformer_signature_lib:encode_additional_fields(Input)).
-
-
-
--module(cipher_housekeep_tests).
-
--include_lib("eunit/include/eunit.hrl").
--include_lib("cipher/include/cipher.hrl").
-
--define(BASE,25500).
--define(PORTS,lists:seq(?BASE,?BASE+2)).
-
-reload_crl_test_() ->
-    {foreachx,
-      fun(Response) ->
-              setup(Response)
+%%--------------------------------------------------------------------
+%% @doc
+%% Convert an ipsmsg record to property list
+%% @end
+%%--------------------------------------------------------------------
+-spec(message_to_list(#ipsmsg{} | #snmmsg{}) -> list()).
+message_to_list(#ipsmsg{} = Message) ->
+    lists:foldl(
+      fun(Field, Acc) ->
+          Value = dbutils:'#get-ipsmsg'(Field, Message),
+          [{Field, Value}] ++ Acc
       end,
-      fun(_, InitEnv) -> cleanup(InitEnv) end,
-      [{<<1:8>>,
-        fun(_,_) -> {"Successful CRL",
-                     {timeout, 10, fun do_successful_crl/0}} end},
-       %% Set timeout value to ensure Eunit does not timeout before TCP connection timeout
-       {<<1:8>>,
-        fun(_,_) -> {"Invalid DSP port",
-                     {timeout, 20, fun do_invalid_dsp_port/0}} end},
-       {<<2:8,"RLXX","CRL not found">>,
-        fun(_,_) -> {"DSP returns error",
-                     {timeout, 10, fun do_dsp_error/0}} end},
-       {<<2:8,"RLXX">>,
-        fun(_,_) -> {"DSP returns error without description",
-                     {timeout, 10, fun do_dsp_error_no_desc/0}} end},
-       {<<3:8>>,
-        fun(_,_) -> {"DSP returns invalid error code",
-                     {timeout, 10, fun do_dsp_invalid_error/0}} end}
-      ]}.
+      [], dbutils:'#info-ipsmsg'(fields));
 
-do_successful_crl() ->
-    application:set_env(cipher,dsp_info,[{dsp,dsp_1,"localhost",?BASE,2},
-                                         {dsp,dsp_2,"localhost",?BASE+1,2},
-                                         {dsp,dsp_3,"localhost",?BASE+2,2}]),
-    ?assertMatch([true,true,true],cipher_housekeep:reload_crl()).
+message_to_list(#snmmsg{} = Message) ->
+    lists:foldl(
+      fun(Field, Acc) ->
+          Value = dbutils:'#get-snmmsg'(Field, Message),
+          [{Field, Value}] ++ Acc
+      end,
+      [], dbutils:'#info-snmmsg'(fields)).
 
-do_invalid_dsp_port() ->
-    application:set_env(cipher,dsp_info,[{dsp,dsp_1,"localhost",?BASE,1},
-                                         {dsp,dsp_2,"localhost",?BASE-1,1},
-                                         {dsp,dsp_3,"localhost",?BASE+2,1}]),
-    ?assertMatch([true,false,true],cipher_housekeep:reload_crl()),
-    meck:unload(ips_log).
+%%--------------------------------------------------------------------
+%% @doc
+%% Sends a request to the receiver bank.
+%% @end
+%%--------------------------------------------------------------------
+-spec(outgoing_message(#ipsmsg{}|[{atom(),term()}], string()) -> {'send_snm' | 'send', {'ok', binary()} | {'error', any()}, list()}).
+outgoing_message(Message, Bank) when is_record(Message, ipsmsg) ->
+    Msg = fpsutils:make_outgoing_message(message_to_list(Message), Bank),
+    outgoing_message(Msg, Bank);
 
+outgoing_message(Message, Bank) when is_list(Message) ->
+    Msg =
+    case proplists:get_value(mtid, Message) of
+        R when (R == ?MTID_REVERSAL); (R == ?MTID_REVERSAL_REPEAT) ->
+        Message;
+        _ ->
+        fpsutils:make_outgoing_message(Message, Bank)
+    end,
+  Fmt = get_format(Bank),
+  {BinMessage, Properties} = conv_out(Fmt,Msg,Bank),
+  publish_outgoing_message(Message, Bank, {BinMessage, Properties}).
 
-do_dsp_error() ->
-    application:set_env(cipher,dsp_info,[{dsp,dsp_1,"localhost",?BASE,1},
-                                         {dsp,dsp_2,"localhost",?BASE+1,1},
-                                         {dsp,dsp_3,"localhost",?BASE+2,1}]),
-    ?assertMatch([false,false,false],cipher_housekeep:reload_crl()),
-    meck:unload(ips_log).
+-spec(outgoing_snm_message(#snmmsg{} | ms() | [{atom(), term()}],
+                           {undefined | bank(), pid(), {undefined | string(), atom(), saf_key(), txid()} })
+                          -> {'send_snm' | 'send', {'ok', binary()} | {'error', any()}, list()}).
+outgoing_snm_message(Message, {Bank, SafPid, SafKey}) when is_record(Message, snmmsg) ->
+    Msg = message_to_list(Message),
+    outgoing_snm_message(Msg, {Bank, SafPid, SafKey});
+outgoing_snm_message(Message, {Bank, SafPid, SafKey}) when is_list(Message) ->
+    Msg =  fpsutils:make_outgoing_message(Message, Bank),
+    Fmt = get_format(Bank),
+    {BinMessage, Properties} = conv_out(Fmt,Msg,Bank),
+    SafPropsList = [{saf_pid_key, {SafPid, SafKey}}],
+    publish_outgoing_message(Message, Bank, {BinMessage, Properties++SafPropsList}).
 
-do_dsp_error_no_desc() ->
-    application:set_env(cipher,dsp_info,[{dsp,dsp_1,"localhost",?BASE,1},
-                                         {dsp,dsp_2,"localhost",?BASE+1,1},
-                                         {dsp,dsp_3,"localhost",?BASE+2,1}]),
-    ?assertMatch([false,false,false],cipher_housekeep:reload_crl()),
-    meck:unload(ips_log).
+publish_outgoing_message(Message, Bank, {BinMessage, Properties} ) ->
+  Ifc_name = ifc_manager:ifc_name(Bank),
+  Pid = whereis(Ifc_name),
+  case proplists:get_value(mtid, Message) of
+    ?MTID_UNSOL_MESSAGE ->                  %SNM
+      Pid ! {send_snm, BinMessage, Properties};
+    _ ->
+      Pid ! {send, BinMessage, Properties}
+  end.
 
-do_dsp_invalid_error() ->
-    application:set_env(cipher,dsp_info,[{dsp,dsp_1,"localhost",?BASE,1},
-                                         {dsp,dsp_2,"localhost",?BASE+1,1},
-                                         {dsp,dsp_3,"localhost",?BASE+2,1}]),
-    ?assertMatch([false,false,false],cipher_housekeep:reload_crl()),
-    meck:unload(ips_log).
-
-setup(Response) ->
-    InitEnv = std_application:init_env(),
-    meck:new(ips_log, [passthrough]),
-    meck:expect(ips_log, start, 0, ok),
-    meck:expect(ips_log,log,fun(_,_) ->ok end),
-    application:set_env(ips_log, ips_logsettings, []),
-    application:set_env(ips_log, active_categories, []),
-    start_listeners(?PORTS,Response),
-    InitEnv.
-
-cleanup(InitEnv) ->
-    application:stop(ips_log),
-    meck:unload(),
-    stop_listeners(?PORTS),
-    std_application:restore_env(InitEnv).
-
-start_listeners(Ports, Response) ->
-    Self = self(),
-    lists:map(
-      fun(Port) ->
-	      Ref = make_ref(),
-	      spawn(
-		fun() ->
-			register(listener_name(Port),self()),
-			{ok,Sock} = gen_tcp:listen(Port,[{reuseaddr,true},binary]),
-			Self ! {started,Ref},
-			{ok,AS} = gen_tcp:accept(Sock),
-			receive
-			    {tcp,AS,_ } ->
-				DataLen = erlang:byte_size(Response),
-				gen_tcp:send(AS,binary:list_to_bin([<<85:8>>,
-								    <<DataLen:32>>,
-								    Response])),
-				receive
-				    {From,DieRef,die} ->
-					unregister(listener_name(Port)),
-					gen_tcp:close(AS),
-					gen_tcp:close(Sock),
-					From ! {DieRef,dying}
-				end;
-			    {From,DieRef,die} ->
-				unregister(listener_name(Port)),
-				gen_tcp:close(AS),
-				gen_tcp:close(Sock),
-				From ! {DieRef,dying}
-			end
-		end),
-	      receive
-		  {started,Ref} ->
-		      ok
-	      end
-      end,Ports).
-
-stop_listeners(Ports) ->
-    lists:map(
-      fun(Port) ->
-	      Ref = make_ref(),
-	      listener_name(Port) ! {self(),Ref,die},
-	      receive
-		  {Ref,dying} ->
-		      ok
-	      after 100 ->
-		      exit(whereis(listener_name(Port)),kill)
-	      end
-      end,Ports).
-
-
-listener_name(Port) ->
-    list_to_atom("listener_on_port_"++integer_to_list(Port)).
+%%--------------------------------------------------------------------
+%% @doc
+%% Return the final response to the originating bank
+%% @end
+%%--------------------------------------------------------------------
+-spec(return_message(#ipsmsg{}|[{atom(),term()}], string()) -> _).
+return_message(Message, undefined) ->
+    %% A transaction is timeout but the blackboard doesn't contain the sending bank
+    %% That's due to fps_flows:do_check crashing and the set_routing not done.
+    %% #ipsmsg.send_bank_pid can have died since the transaction was inserted in
+    %% blackboard so we drop the message.
+    %% If the bank sends a repeat, switch returns the expected rejection code
+    case fpsutils:get_send_bank_code(Message) of
+        undefined ->
+            ok;
+        BankCode ->
+            return_message(Message, BankCode)
+    end;
+return_message(Message, Bank) when is_record(Message, ipsmsg) ->
+    return_message(message_to_list(Message), Bank);
+return_message(Message, Bank) when is_list(Message) ->
+    %% TODO use a cached version of get_port
+    Fmt = get_format(Bank),
+    {BinMessage, Properties} = conv_out(Fmt,Message,Bank),
+    Pid = fpsutils:get_send_pid(Message),
+    %%    ?TRACE("About to return message to PID ~p~n",[Pid]),
+    MsgProp = case proplists:lookup(msg_properties,Message) of
+          none ->
+              Properties;
+          {msg_properties, undefined} ->
+              Properties;
+          {msg_properties, Value} ->
+              lists:append(Properties, Value)
+          end,
+    send_to_interface(Pid, BinMessage, MsgProp).
 
 
 
--module(cipher_housekeep).
+%%--------------------------------------------------------------------
+%% @doc
+%% Handles the incoming proplist.
+%% @end
+%%--------------------------------------------------------------------
+incoming_proplist(Msg0, If, Pid, Time, MsgProp) ->
+    counter:increment({?MESSAGES_RECEIVED_VALID, If}),
+    ActionCode = proplists:get_value(actionCode,Msg0),
+    Msg = [{internalActionCode, ips_codes:to_internal(ActionCode)} | Msg0],
+    case fpsutils:is_message_reject(Msg) of
+        false ->
+            M0 = possibly_remove_mac2(Msg),
+            M1 = fpsutils:set_time_in(Time, M0),
+            M1a = fpsutils:set_send_pid(Pid, M1),
+            M2 = fpsutils:set_send_bank_code(If, M1a),
+            M3 = fpsutils:set_msg_properties(MsgProp,M2),
+            FPid = fpsutils:get_txid(M3),
+            MTid = fpsutils:get_mtid(M3),
+            M4 = dbutils:'#set-ipsmsg'(M3, #ipsmsg{}),
+            Start = os:timestamp(),
+            ?LOG_DEBUG(?MODULE, ?LINE, FPid, "distribute_message started", []),
+            Ret = distribute_message(MTid, FPid, M4, MsgProp),
+            Diff = timer:now_diff(os:timestamp(), Start),
+            ?LOG_DEBUG(?MODULE, ?LINE, FPid, "distribute_message took: ~p", [Diff]),
+            Ret;
+        true ->
+        counter:increment({?MESSAGES_RECEIVED_ISO20022_REJECTION, If}),
 
--include("cipher.hrl").
--export([reload_crl/0]).
+        ips_log:log(rejection_message_received,[If, Msg]),
 
--define(COMMAND_RELOAD_CRL,0).
-
--spec(reload_crl() -> [true|false]).
-reload_crl() ->
-    {ok, DSPs} = application:get_env(cipher,dsp_info),
-    [reload_crl({Host, Port}) || {dsp, _, Host, Port, _} <- DSPs].
-
--spec(reload_crl({any(),any()}) -> true | false).
-reload_crl(HsmConn={IP,Port}) ->
-    case send_reload_crl(HsmConn) of
-        ok ->
-            true;
-        {dsp_error, Code, Desc} ->
-            Text = lists:flatten(io_lib:format("DSP returned code ~s (~s)",[Code,Desc])),
-            ips_log:log(reload_crl_error,[IP,Port,Text]),
-            false;
-        {dsp_error, X} ->
-            Text = lists:flatten(io_lib:format("DSP returned invalid response ~p",[X])),
-            ips_log:log(reload_crl_error,[IP,Port,Text]),
-            false;
-        {error, Reason} ->
-            ips_log:log(reload_crl_error,[IP,Port,Reason]),
-            false
+            %TODO: Here we could send an BANK_REJECT_MESSAGE event to the backoffice, which
+            %reportedly can process it. However, we don't as it's not needed for the current
+            %release.
+            ok
     end.
 
--spec(send_reload_crl({any(),any()}) -> ok | {ok, any()} | {error, any()}).
-send_reload_crl({IP,Port}) ->
-    Msg = sp_interface:encode(housekeeping,0,<<?COMMAND_RELOAD_CRL>>),
-    case gen_tcp:connect(IP,Port,[{active,once},binary]) of
-	{ok,Sock} ->
-            Res = case cipher_common:send_and_receive(Sock,Msg) of
-                      {ok, <<85:8,1:32,1:8>>} ->
-                        ok;
-                      {ok, <<85:8,_Size:32,2:8,ErrorCode:4/binary,ErrorDesc/binary>>} ->
-                          {dsp_error,binary_to_list(ErrorCode),binary_to_list(ErrorDesc)};
-                      {ok, <<85:8,_Size:32,2:8,ErrorCode:4/binary>>} ->
-                          {dsp_error,binary_to_list(ErrorCode),""};
-                      X ->
-                          {dsp_error,X}
-                  end,
-            catch gen_tcp:close(Sock),
-            Res;
-        {error, Reason}  ->
-            {error, Reason}
+get_format("mgw") -> iso8583;
+get_format("smsgw") -> iso8583;
+get_format(Bank) -> ifport:get_format(Bank).
+
+send_to_interface(Pid, BinMessage, MsgProp) ->
+    Pid ! {send, BinMessage, MsgProp},
+    ok.
+
+distribute_message(?MTID_NETMGT_REQUEST, _, #ipsmsg{send_bank_code=Bank,
+                            functionCode= FunctionCode} = Message, _)
+  when FunctionCode =:= ?FNC_SONSND; FunctionCode =:= ?FNC_SOFFSND ->
+    AC = case member_status:update(Bank, FunctionCode) of
+         ok ->
+         ips_codes:to_external(accept_code, ?ACCEPT_OK);
+         _ ->
+         ips_codes:to_external(reason_code, ?REJ_OTHER)
+     end,
+    Response = fpsutils:make_netmgt_response_message(Message, AC),
+    return_message(Response,Bank);
+distribute_message(?MTID_NETMGT_REQUEST, _,
+                   #ipsmsg{functionCode = ?FNC_ECHOTEST,
+                           send_bank_code = Bank,
+                           send_pid = Pid} = Message, _) ->
+    %% An echo request is a valid reason to reset the echo timer.
+    Pid ! echo_reset,
+    Response = fpsutils:make_netmgt_response_message(Message, ?NETMGT_OK),
+    return_message(Response, Bank);
+distribute_message(?MTID_NETMGT_RESPONSE, Txid, #ipsmsg{functionCode = ?FNC_ECHOTEST,
+                                                        send_pid = Pid,
+                                                        actionCode = ActionCode}, _) ->
+    %% Special case for echo responses: just notify the session
+    %% process.
+    Pid ! {echo_response, Txid, ActionCode},
+    ok;
+distribute_message(?MTID_REVERSAL_RESPONSE, Txid, Message, _) ->
+    OrderedNodes = transaction_distributor:txid_to_nodes(Txid),
+    queue_saf_response(OrderedNodes, Txid, Message, []);
+distribute_message(Mtid, Txid, Message, _) ->
+    %% If it's a payment request or a payment response, we need to
+    %% notify the session process, so it can reset its echo timer (see
+    %% story 160).
+    case lists:member(Mtid, [?MTID_FIN_REQUEST, ?MTID_FIN_REQUEST_REPEAT, ?MTID_FIN_RESPONSE]) of
+        true ->
+            Message#ipsmsg.send_pid ! echo_reset;
+        false ->
+            ok
+    end,
+    OrderedNodes = transaction_distributor:txid_to_nodes(Txid),
+    case {Mtid, fpsutils:is_dd_reversal_response(Message)} of
+        {?MTID_FIN_RESPONSE, true} ->
+            ?LOG_DEBUG(?MODULE, ?LINE, Txid, "queue_saf_response", []),
+            queue_saf_response(OrderedNodes, Txid, Message, []);
+    {?MTID_FIN_RESPONSE, _} ->
+        Fun = fun(N) ->
+              case rpc:call(N, ifc_manager, is_ok_to_distribute, []) of
+                  Result when is_boolean(Result) ->
+                  Result;
+                  _ ->
+                  %% In case of timeout or any error related to the rpc
+                  %% call, we should not hash anything to this node.
+                  false
+              end
+          end,
+            %% check local BB, if there is a transaction there then there is no point of checking the other site
+            {OrderedLocalNodes, OrderedRemoteNodes} = partition_by_sites(OrderedNodes),
+            case fpsutils:check_in_blackboard(Txid) of
+                true ->
+                    queue_message_on_node(OrderedLocalNodes, Txid, Message, Fun);
+                _ ->
+                    queue_message_on_node(OrderedRemoteNodes, Txid, Message, Fun)
+            end;
+        _ ->
+        Fun = fun(N) -> status:node_ready(N) end,
+            queue_message_on_node(OrderedNodes, Txid, Message, Fun)
+    end.
+
+partition_by_sites(OrderedNodes) ->
+    MySite = transaction_distributor:nodes_in_my_site(),
+    RemoteNodes = OrderedNodes -- MySite,
+    LocalNodes = OrderedNodes -- RemoteNodes,
+    {LocalNodes, RemoteNodes}.
+
+queue_saf_response([], Txid, Message, Errors) ->
+    %% If none of the nodes wants the reversal response, let's report
+    %% what all of them said.
+    ips_log:log(unable_to_queue_reversal_response,[Message#ipsmsg.send_bank_code, Txid, Errors]),
+
+    {error,{no_node_available,Txid,Message}};
+queue_saf_response([N|Tail], Txid, Message, Errors) ->
+    case lists:member(N, [node()|nodes()]) of
+    true ->
+        case catch saf_handler:pid(N, Message#ipsmsg.send_bank_code, Txid, ?TXN) of
+        {ok, Pid} when is_pid(Pid) ->
+            Pid ! Message,
+                    ok;
+        X ->
+                    %% This might be normal; maybe the reversal is
+                    %% being handled by some other node than the first
+                    %% in priority order.  Let's hold on to that error
+                    %% message just in case, though...
+            %% In BCSIS reversals don't use txid, so we don't know the node...
+                    queue_saf_response(Tail, Txid, Message, [N, X|Errors])
+        end;
+    false ->
+        queue_saf_response(Tail, Txid, Message, Errors)
+    end.
+
+queue_message_on_node([], Txid, Message, _Fun) ->
+    ips_log:log(no_node_available,[Txid,Message]),
+    {error,{no_node_available,Txid,Message}};
+queue_message_on_node([N|Tail], Txid, Message, Fun) ->
+            Start = os:timestamp(),
+            ?LOG_DEBUG(?MODULE, ?LINE, Txid, "queue_message_on_node started: ~p", [N]),
+    case lists:member(N, [node()|nodes()]) andalso
+    Fun(N) of
+    true ->
+            %% XXX: added catch here to figure out soak test crash.  need
+            %% to reevaluate or at least log.
+            ?LOG_DEBUG(?MODULE, ?LINE, Txid, "rpc queue_message:add_request started on: ~p", [N]),
+        case catch queue_manager:add_request(N,{Txid, Message}) of
+        Bool when is_boolean(Bool) ->
+                Diff = timer:now_diff(os:timestamp(), Start),
+                ?LOG_DEBUG(?MODULE, ?LINE, Txid, "queue_message_on_node ~p took: ~p", [N, Diff]),
+            ok;
+        Other ->
+            ips_log:log(add_queue_manager_failed,[N, Txid, Other, Message]),
+            ok
+        end;
+    false ->
+        queue_message_on_node(Tail, Txid, Message, Fun)
     end.
 
 
+%% @doc Return an admin message to the submitter
+admin_to_submitter(Bin, If, Pid, Fnc, MsgProp) ->
+    Size = size(Bin),
+    if
+        Size > 255 ->
+            <<Info:255/bytes,_/binary>> = Bin;
+        true ->
+            Info = Bin
+    end,
+    Msg = [
+           {mtid, ?MTID_ADMIN_ADVICE},
+           {functionCode, Fnc},
+           {infotext, binary_to_list(Info)}
+      ],
+    {Bin2, Properties} = conv_out(get_format(If), Msg,If),
+    %% NB this needs to go back on exactly the same session
+    %% it arrived on, so return to exact same socket_session
+    send_to_interface(Pid, Bin2, lists:append(MsgProp, Properties)).
 
+-spec conv_out(Type :: iso8583 | iso20022 | iso20022_bcsis,
+               Msg :: proplists:proplist({atom(), term()}),
+               If :: string()) ->
+            {{ok, binary()}, proplists:proplist()}.
+conv_out(iso8583,Msg,If) ->
+    {_, Fout} = fpscache:get_convfns({iso8583,ci,1}),
+    case fpsutils:is_macneeded(Msg) of
+    true ->
+        Faked = lists:keystore(mac2,1,Msg,{mac2,"0000000000000000"}),
+        {MOut, _} = Fout(Faked),
+        BinMessage = list_to_binary(MOut),
+        ToSign = binary:part(BinMessage,{0,byte_size(BinMessage)-16}),
+        %% Generated signature from DSP is 20 bytes, while our sp_sim generates 16 bytes
+        {ok,Signature} = cipher:sign(ToSign,ifport:encryption_key(If)),
+        MAC2 = case erlang:byte_size(Signature) > 16 of
+               true -> binary:part(Signature,0,16);
+               false -> Signature
+           end,
+        NewMsg = lists:keystore(mac2,1,Msg,{mac2,binary_to_list(MAC2)});
+    false ->
+        NewMsg = Msg
+    end,
+    {NMOut, Type} = Fout(NewMsg),
+    Properties = [{raw_type, Type}, {raw_status, ?RAW_VALID}, {raw_txid, get_txid(Msg)},
+          {raw_msgid, ""}, {raw_orig_msgid, ""}, {raw_orig_msgnm, ""},
+          {raw_createdtimestamp, proplists:get_value(transmissionDateAndTime, Msg)},
+          {raw_nm_txns, ""}, {raw_format, iso8583}],
+    {{ok, list_to_binary(NMOut)}, Properties};
+conv_out(iso20022_bcsis ,MsgIn, If) ->
+    {_, Fout} = fpscache:get_convfns({iso20022_bcsis,1}),
+    Msg = fpsutils:add_credt(MsgIn),
+    {Tmp, Type} = Fout(Msg),
+    Properties = [{raw_type, Type}, {raw_status, ?RAW_VALID}, {raw_txid, get_txid(Msg)},
+          {raw_msgid, fpsutils:get_outgoing_message_id(Msg)},
+          {raw_nm_txns, fpsutils:get_number_of_transactions(Msg)},
+          {raw_orig_msgnm, fpsutils:get_original_message_name_id(Msg)},
+          {raw_orig_msgid, fpsutils:get_original_message_id(Msg)},
+                  {raw_createdtimestamp, proplists:get_value('CreDt', fpsutils:get_additional_info(Msg))},
+          {raw_format, iso20022_bcsis}],
+    ?flog("~p ~p Tmp: '~p' ~n", [?MODULE, ?LINE, Tmp]),
+    Tmp1 = erlang:iolist_to_binary(re:replace(Tmp, <<"\r\n *">>, <<>>, [global])),
+    Tmp2 = erlang:iolist_to_binary(re:replace(Tmp1, <<"\n *">>, <<>>, [global])),
+    Tmp3 = erlang:iolist_to_binary(
+             re:replace(Tmp2, <<"<\\?xml version=\"1.0\"\\?>">>, 
+                        <<"<?xml version=\"1.0\" encoding=\"UTF-8\"?>">>, [global])),
 
+    Signed = msg_transformer_signature_lib:ensure_signed(Tmp3, MsgIn, If),
+    ?flog("~p ~p {Tmp3, Signed}: '~p' ~n", [?MODULE, ?LINE, {Tmp3, Signed}]),
+    {Signed, Properties}; %%% FIXME signature!
+conv_out(iso20022,MsgIn,If) ->
+    {_, Fout} = fpscache:get_convfns({iso20022,1}),
+    Msg = fpsutils:add_credt(MsgIn),
+    {Tmp, Type} = Fout(Msg),
+    Properties = [{raw_type, Type}, {raw_status, ?RAW_VALID}, {raw_txid, get_txid(Msg)},
+          {raw_msgid, fpsutils:get_outgoing_message_id(Msg)},
+          {raw_nm_txns, fpsutils:get_number_of_transactions(Msg)},
+          {raw_orig_msgnm, fpsutils:get_original_message_name_id(Msg)},
+          {raw_orig_msgid, fpsutils:get_original_message_id(Msg)},
+                  {raw_createdtimestamp, proplists:get_value('CreDt', fpsutils:get_additional_info(Msg))},
+          {raw_format, iso20022}],
+    {iso20022conv:ensure_message_signed(Tmp, If), Properties}.
 
+possibly_remove_mac2(Msg) ->
+    lists:keydelete(mac2,1,Msg).
 
-
-
-
-
+get_txid(Msg) ->
+    case proplists:get_value(txid, Msg) of
+    undefined ->
+        proplists:get_value(msgid, Msg);
+    V ->
+        V
+    end.
