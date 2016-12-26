@@ -113,3 +113,36 @@ to_function([], TZ) -> to_func(do_nothing, TZ).
 
 to_func(Name, TZ) ->
     {Name, TZ}.
+
+
+
+
+%%%=============================================================================
+%%% Copyright (C) 2016, Vocalink
+%%% Header for timestamp formatting related modules
+%%%=============================================================================
+-type local_or_universal() :: local | universal.
+-type fmt_token()          :: {function, integer(), {atom(), local_or_universal()}} |
+                              {string, integer(), string()}.
+
+-define(DEF_TIMESTAMP_FMT, "%d %b %Y-%H:%M:%S.%N,").
+
+-record(date_info, {
+          local_time     :: calendar:datetime(),
+          timezone_diff  :: number(),
+          universal_time :: calendar:datetime(),
+          microsecs      :: non_neg_integer(),
+          log_entry      :: binary()
+         }).
+
+%% the parser will put the required datetime into format_dt_info.date_time
+%% from #date_info.local_time or #date_info.universal_time depending on
+%% format specified, so functions in format_dt don't have to check...
+-record(format_dt_info, {
+          date_time      :: calendar:datetime(),
+          timezone_diff  :: number(),
+          universal_time :: calendar:datetime(),
+          microsecs      :: non_neg_integer(),
+          log_entry      :: binary()
+         }).
+elogger_format
